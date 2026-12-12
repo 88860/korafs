@@ -1,0 +1,115 @@
+server:
+  # 默认仅绑定本机回环地址 127.0.0.1:8080（不默认暴露对公 Web 端口）
+  # 如需对公双栈（IPv4 + IPv6）访问，可改为 "0.0.0.0:9999" 或启动时传入 --public --port 9999
+  listen: "127.0.0.1:8080"
+  db_path: "./data/korafs.db"
+  use_x_accel: false
+
+auth:
+  # 首次直接执行 ./korafs 时会自动生成 64 位高熵随机密钥；手动编写请用 `openssl rand -hex 32` 生成（严禁小于 16 位或保留占位符）
+  jwt_secret: "replace_with_openssl_rand_hex_32_strong_random_jwt_secret_key_01"
+  share_hmac_secret: "replace_with_openssl_rand_hex_32_strong_random_hmac_secret_key_02"
+  token_ttl_hours: 168
+
+mounts:
+  - name: "root"
+    path: "/mnt/data"
+    nginx_internal_prefix: "/_internal/root"
+    readonly: false
+
+webdav:
+  enabled: false
+  port: 4918
+  root_dir: ""
+  readonly: false
+  username: "webdav"
+  password: ""
+
+media:
+  ffmpeg_bin: "ffmpeg"
+  ffprobe_bin: "ffprobe"
+  # auto 自动探测宿主机 NVENC / QSV / VAAPI / RKMPP / VideoToolbox 硬件加速并支持多线程软解回退
+  hwaccel: "auto"
+  hls_tmp_dir: "/dev/shm/korafs-hls"
+  hls_idle_timeout_sec: 30
+  probe_workers: 4
+  thumbs_dir: "./data/thumbs"
+  thumb_workers: 4
+  sevenzip_bin: "7z"
+  max_extract_gb: 50
+
+subtitles:
+  # 手动在线匹配字幕时默认不保存到视频所在文件夹
+  auto_save_beside_video: false
+  default_languages: ["zh-cn", "zh", "chs"]
+  providers:
+    - type: "subtitlecat"
+      name: "subtitlecat"
+    - type: "shooter"
+      name: "shooter"
+    - type: "opensubtitles"
+      name: "opensubtitles"
+      api_key: ""
+    # 可选配置 SubDL / Assrt (伪射手) Token 进一步提升命中率：
+    # - type: "subdl"
+    #   name: "subdl"
+    #   api_key: ""
+    # - type: "assrt"
+    #   name: "assrt"
+    #   token: ""
+
+office:
+  # 默认无需外置服务即可在浏览器新标签页预览并编辑 Word (.docx) / Excel (.xlsx,.csv) / PPT (.pptx) / Markdown / 代码
+  # 若部署了独立 OnlyOffice DocumentServer 可按需开启
+  enabled: false
+  provider: "onlyoffice"
+  server_url: "http://127.0.0.1:8082"
+  jwt_secret: "replace_with_onlyoffice_jwt_secret"
+
+downloaders:
+  # 部署默认不安装、也不开启任何下载器；可在 Web「设置 -> 下载器调用设置」勾选并一键应用自动配置：
+  # 1) 下载目录默认绑定为项目管理的存储根目录（save_path 留空即自动使用 root 根目录）
+  # 2) 默认仅监听本机回环地址（127.0.0.1 / ::1），不暴露对外 Web 端口
+  # 3) qBittorrent / aria2 / Transmission 默认自动拉取公共 Trackers，且全部引擎启用原生双栈 (IPv4 + IPv6) 与双栈 DNS
+  qbittorrent:
+    enabled: false
+    url: "http://127.0.0.1:8081"
+    username: "admin"
+    password: ""
+    save_path: ""
+    auto_trackers: true
+  aria2:
+    enabled: false
+    rpc_url: "http://127.0.0.1:6800/jsonrpc"
+    secret: ""
+    save_path: ""
+    auto_trackers: true
+  transmission:
+    enabled: false
+    rpc_url: "http://127.0.0.1:9091/transmission/rpc"
+    username: ""
+    password: ""
+    save_path: ""
+    auto_trackers: true
+  # 本机原生迅雷（无 Docker 直装 xlp，仅监听本机回环；启用后可在设置页弹窗登录迅雷账号）
+  xunlei:
+    enabled: false
+    url: "http://127.0.0.1:2345"
+    username: ""
+    password: ""
+    save_path: ""
+
+ui:
+  language: "zh-cn"        # zh-cn | zh-tw | en
+  site_title: "KoraFS"
+  accent_color: "#0a84ff"
+  bg_color: ""
+  surface_color: ""
+  bg_pattern: ""           # "" | aurora | dots | grid | waves | prism | custom
+  bg_custom: ""
+  icon_pack: "folded"      # folded | vivid | minimal | pastel
+  site_icon_url: ""
+  login_badge: "K"
+  login_title: "KoraFS"
+  login_subtitle: "私有文件、影音播放与统一下载控制台"
+  login_notice: ""

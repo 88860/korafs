@@ -1,0 +1,22 @@
+export interface FileEntry {
+  name: string; path: string; is_dir: boolean; size: number; mtime: number; mime: string; item_count?: number | null;
+}
+export interface DownloadTask {
+  id: string; engine: 'qb' | 'aria2' | 'transmission' | 'xunlei'; name: string; status: string;
+  progress: number; total_size: number; completed_size: number;
+  dl_speed: number; ul_speed: number; save_path: string; has_video?: boolean; created_at?: number; error_message?: string | null;
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`/api/v1${path}`, {
+    credentials: 'include',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ message: res.statusText }));
+    throw new Error(err.message || res.statusText);
+  }
+  return res.json();
+}

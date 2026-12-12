@@ -1,0 +1,233 @@
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, Method},
+    response::Response,
+    Json,
+};
+use jsonwebtoken::{encode, EncodingKey, Header};
+use korafs_auth::jwt::AuthUser;
+use korafs_auth::share_sign::{sign_share, verify_share};
+use korafs_core::context::{resolve_dynamic_base_url, CoreState};
+use korafs_core::error::AppError;
+use korafs_core::http_stream::serve_file_optimal_for_user;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::UNIX_EPOCH;
+
+#[derive(Deserialize)]
+pub struct OfficeQuery {
+    pub mount: String,
+    pub path: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct OfficeInitResponse {
+    pub server_url: String,
+    pub editor_config: serde_json::Value,
+    pub token: String,
+}
+
+fn classify_office_doc(ext: &str) -> Option<&'static str> {
+    match ext {
+        "docx" | "doc" | "odt" | "rtf" | "txt" => Some("word"),
+        "xlsx" | "xls" | "ods" | "csv" => Some("cell"),
+        "pptx" | "ppt" | "odp" => Some("slide"),
+        _ => None,
+    }
+}
+
+pub async fn get_editor_config(
+    user: AuthUser,
+    headers: HeaderMap,
+    State(core): State<CoreState>,
+    Query(q): Query<OfficeQuery>,
+) -> Result<Json<OfficeInitResponse>, AppError> {
+    if !core.config.office.enabled {
+        return Err(AppError::BadRequest("OnlyOffice 未启用".into()));
+    }
+    let (mount, full, clean_rel) =
+        core.mounts.resolve_for_user(&q.mount, &q.path, &user.root_dir, user.readonly)?;
+    let meta = tokio::fs::metadata(&full).await?;
+    let filename = full.file_name().and_then(|n| n.to_str()).unwrap_or("document");
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let doc_type = classify_office_doc(&ext)
+        .ok_or_else(|| AppError::BadRequest(format!("不支持的文档格式: .{}", ext)))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let doc_key = format!("{:x}", doc_key_hash(&q.mount, &clean_rel, mtime, meta.len()));
+    let exp = chrono::Utc::now().timestamp() + 3600;
+    let raw_token = format!("office:{}:{}:{}", user.user_id, q.mount, clean_rel);
+    let sig = sign_share(&raw_token, exp, &core.config.auth.share_hmac_secret);
+    let base = resolve_dynamic_base_url(&headers, &core.config.server.listen);
+    let enc_path = utf8_percent_encode(&clean_rel, NON_ALPHANUMERIC).to_string();
+    let file_url = format!(
+        "{}/api/v1/office/raw?uid={}&mount={}&path={}&exp={}&sign={}",
+        base, user.user_id, q.mount, enc_path, exp, sig
+    );
+    let callback_url = format!(
+        "{}/api/v1/office/callback?uid={}&mount={}&path={}&exp={}&sign={}",
+        base, user.user_id, q.mount, enc_path, exp, sig
+    );
+
+    let can_edit = !mount.readonly && !user.readonly;
+    let requested_edit = q.mode.as_deref() == Some("edit") && can_edit;
+    let editor_mode = if requested_edit { "edit" } else { "view" };
+
+    let editor_config = json!({
+        "documentType": doc_type,
+        "document": {
+            "fileType": ext,
+            "key": doc_key,
+            "title": filename,
+            "url": file_url,
+            "permissions": { "edit": requested_edit, "download": true, "print": true }
+        },
+        "editorConfig": {
+            "mode": editor_mode,
+            "lang": "zh-CN",
+            "callbackUrl": callback_url,
+            "user": { "id": user.user_id.to_string(), "name": user.username }
+        }
+    });
+    let jwt_token = encode(
+        &Header::default(),
+        &editor_config,
+        &EncodingKey::from_secret(core.config.office.jwt_secret.as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    Ok(Json(OfficeInitResponse {
+        server_url: core.config.office.server_url.clone(),
+        editor_config,
+        token: jwt_token,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct OfficeSignedQuery {
+    #[serde(default)]
+    pub uid: i64,
+    #[serde(default)]
+    pub mount: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub exp: i64,
+    #[serde(default)]
+    pub sign: String,
+}
+
+#[derive(Deserialize)]
+pub struct OnlyOfficeCallback {
+    pub status: i32,
+    pub url: Option<String>,
+}
+
+pub async fn serve_office_raw(
+    method: Method,
+    headers: HeaderMap,
+    State(core): State<CoreState>,
+    Query(q): Query<OfficeSignedQuery>,
+) -> Result<Response, AppError> {
+    let raw_token = format!("office:{}:{}:{}", q.uid, q.mount, q.path);
+    if q.uid <= 0 || q.mount.is_empty() || q.sign.is_empty() || !verify_share(&raw_token, q.exp, &q.sign, &core.config.auth.share_hmac_secret) {
+        return Err(AppError::Unauthorized("Unauthorized".into()));
+    }
+    let (user_root, user_readonly) = korafs_auth::jwt::load_user_scope_by_id(&core, q.uid).await?;
+    serve_file_optimal_for_user(&core, &q.mount, &q.path, &user_root, user_readonly, method, &headers, false).await
+}
+
+fn is_allowed_office_callback_url(callback_url: &str, configured_server_url: &str) -> bool {
+    let Ok(cb) = reqwest::Url::parse(callback_url) else {
+        return false;
+    };
+    let Ok(srv) = reqwest::Url::parse(configured_server_url) else {
+        return false;
+    };
+    matches!(cb.scheme(), "http" | "https")
+        && cb.username().is_empty()
+        && cb.password().is_none()
+        && cb.scheme() == srv.scheme()
+        && cb.host_str() == srv.host_str()
+        && cb.port_or_known_default() == srv.port_or_known_default()
+}
+
+pub async fn office_callback(
+    State(core): State<CoreState>,
+    Query(q): Query<OfficeSignedQuery>,
+    Json(payload): Json<OnlyOfficeCallback>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if !core.config.office.enabled {
+        return Err(AppError::Forbidden("OnlyOffice 未启用".into()));
+    }
+    let raw_token = format!("office:{}:{}:{}", q.uid, q.mount, q.path);
+    if q.uid <= 0 || q.mount.is_empty() || q.sign.is_empty() || !verify_share(&raw_token, q.exp, &q.sign, &core.config.auth.share_hmac_secret) {
+        return Err(AppError::Unauthorized("Unauthorized".into()));
+    }
+    if matches!(payload.status, 2 | 6)
+        && let Some(url) = payload.url
+    {
+        if !is_allowed_office_callback_url(&url, &core.config.office.server_url) {
+            return Err(AppError::Forbidden("回调下载地址与配置的 OnlyOffice 服务不匹配".into()));
+        }
+        let (user_root, user_readonly) = korafs_auth::jwt::load_user_scope_by_id(&core, q.uid).await?;
+        let (mount, full, _) = core.mounts.resolve_for_user(&q.mount, &q.path, &user_root, user_readonly)?;
+        if mount.readonly || user_readonly {
+            return Err(AppError::Forbidden("只读目录不允许写入".into()));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if resp.status().is_redirection() {
+            return Err(AppError::Forbidden("回调下载地址不允许重定向".into()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let tmp = full.with_extension("korafs_office_tmp");
+        tokio::fs::write(&tmp, &bytes).await?;
+        tokio::fs::rename(&tmp, &full).await?;
+    }
+    Ok(Json(json!({ "error": 0 })))
+}
+
+fn doc_key_hash(mount: &str, rel: &str, mtime: u64, size: u64) -> u128 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{}:{}:{}:{}", mount, rel, mtime, size));
+    u128::from_be_bytes(h.finalize()[..16].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn office_callback_url_must_match_configured_origin() {
+        let srv = "https://office.example.com:8443";
+        assert!(is_allowed_office_callback_url(
+            "https://office.example.com:8443/cache/files/abc/output.docx",
+            srv
+        ));
+        assert!(!is_allowed_office_callback_url("http://127.0.0.1:8080/secret", srv));
+        assert!(!is_allowed_office_callback_url("https://evil.example.com:8443/x", srv));
+        assert!(!is_allowed_office_callback_url("https://office.example.com:9000/x", srv));
+        assert!(!is_allowed_office_callback_url("https://user:pass@office.example.com:8443/x", srv));
+    }
+}

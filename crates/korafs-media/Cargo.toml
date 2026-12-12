@@ -1,0 +1,24 @@
+[package]
+name = "korafs-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+korafs-core = { path = "../korafs-core" }
+korafs-auth = { path = "../korafs-auth" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+dashmap.workspace = true
+encoding_rs.workspace = true
+tracing.workspace = true

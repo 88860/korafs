@@ -1,0 +1,245 @@
+import readXlsxFile from 'read-excel-file/browser';
+import JSZip from 'jszip';
+
+export interface SheetTab {
+  name: string;
+  rows: string[][];
+}
+
+function xmlEscape(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function colRef(colIdx: number): string {
+  let n = colIdx;
+  let s = '';
+  while (n >= 0) {
+    s = String.fromCharCode((n % 26) + 65) + s;
+    n = Math.floor(n / 26) - 1;
+  }
+  return s;
+}
+
+function parseDelimitedText(text: string, delimiter: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i++;
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows.length > 0 ? rows : [['']];
+}
+
+function serializeDelimitedText(rows: string[][], delimiter: string): string {
+  return rows
+    .map((row) =>
+      row
+        .map((val) => {
+          const s = String(val ?? '');
+          if (s.includes('"') || s.includes('\n') || s.includes('\r') || s.includes(delimiter)) {
+            return `"${s.replace(/"/g, '""')}"`;
+          }
+          return s;
+        })
+        .join(delimiter)
+    )
+    .join('\r\n');
+}
+
+function normalizeRows(rawRows: string[][]): string[][] {
+  const colCount = Math.max(6, ...rawRows.map((r) => r.length));
+  const base = rawRows.length > 0 ? rawRows : [['']];
+  return base.map((r) => {
+    const copy = [...r];
+    while (copy.length < colCount) copy.push('');
+    return copy;
+  });
+}
+
+function formatCellValue(cell: unknown): string {
+  if (cell === null || cell === undefined) return '';
+  if (cell instanceof Date) {
+    return Number.isNaN(cell.getTime()) ? '' : cell.toISOString().slice(0, 10);
+  }
+  return String(cell);
+}
+
+export async function parseSpreadsheet(buf: ArrayBuffer, ext: string): Promise<SheetTab[]> {
+  const lower = ext.toLowerCase();
+  if (lower === 'csv' || lower === 'tsv') {
+    let text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+    if (text.includes('\uFFFD')) {
+      try {
+        text = new TextDecoder('gb18030').decode(buf);
+      } catch {
+        // keep utf-8
+      }
+    }
+    const rows = parseDelimitedText(text, lower === 'tsv' ? '\t' : ',');
+    return [{ name: lower.toUpperCase(), rows: normalizeRows(rows) }];
+  }
+
+  if (lower === 'xls' || lower === 'ods') {
+    throw new Error('旧版二进制 .xls / .ods 格式不支持浏览器直接解析，请转换为 .xlsx 或开启 OnlyOffice');
+  }
+
+  const blob = new Blob([buf], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const sheets = await readXlsxFile(blob);
+  const tabs: SheetTab[] = [];
+  if (Array.isArray(sheets)) {
+    for (let idx = 0; idx < sheets.length; idx++) {
+      const entry: any = sheets[idx];
+      if (entry && Array.isArray(entry.data)) {
+        const name = typeof entry.sheet === 'string' && entry.sheet.trim() ? entry.sheet : `Sheet${idx + 1}`;
+        const aoa = entry.data.map((row: unknown) =>
+          Array.isArray(row) ? row.map((cell) => formatCellValue(cell)) : []
+        );
+        tabs.push({ name, rows: normalizeRows(aoa) });
+      } else if (Array.isArray(entry)) {
+        const aoa = sheets.map((row: unknown) =>
+          Array.isArray(row) ? row.map((cell) => formatCellValue(cell)) : []
+        );
+        tabs.push({ name: 'Sheet1', rows: normalizeRows(aoa) });
+        break;
+      }
+    }
+  }
+  return tabs.length > 0 ? tabs : [{ name: 'Sheet1', rows: normalizeRows([['']]) }];
+}
+
+export async function serializeSpreadsheet(tabs: SheetTab[], ext: string): Promise<Uint8Array> {
+  const lower = ext.toLowerCase();
+  const safeTabs = tabs.length > 0 ? tabs : [{ name: 'Sheet1', rows: [['']] }];
+  if (lower === 'csv' || lower === 'tsv') {
+    const text = serializeDelimitedText(safeTabs[0].rows, lower === 'tsv' ? '\t' : ',');
+    return new TextEncoder().encode(text);
+  }
+
+  const zip = new JSZip();
+  const sheetEntries = safeTabs.map((tab, idx) => ({
+    id: idx + 1,
+    rId: `rId${idx + 1}`,
+    path: `worksheets/sheet${idx + 1}.xml`,
+    name: (tab.name || `Sheet${idx + 1}`).replace(/[\\/*?:[\]]/g, '_').slice(0, 31) || `Sheet${idx + 1}`,
+    rows: tab.rows,
+  }));
+
+  const contentTypes = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+    '<Default Extension="xml" ContentType="application/xml"/>',
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    ...sheetEntries.map(
+      (s) =>
+        `<Override PartName="/xl/${s.path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    ),
+    '</Types>',
+  ].join('');
+  zip.file('[Content_Types].xml', contentTypes);
+
+  const rootRels = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>',
+    '</Relationships>',
+  ].join('');
+  zip.file('_rels/.rels', rootRels);
+
+  const workbookXml = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+    '<sheets>',
+    ...sheetEntries.map(
+      (s) => `<sheet name="${xmlEscape(s.name)}" sheetId="${s.id}" r:id="${s.rId}"/>`
+    ),
+    '</sheets>',
+    '</workbook>',
+  ].join('');
+  zip.file('xl/workbook.xml', workbookXml);
+
+  const wbRels = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    ...sheetEntries.map(
+      (s) =>
+        `<Relationship Id="${s.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.path}"/>`
+    ),
+    '</Relationships>',
+  ].join('');
+  zip.file('xl/_rels/workbook.xml.rels', wbRels);
+
+  for (const s of sheetEntries) {
+    const rowsXml = s.rows
+      .map((row, rIdx) => {
+        const cellsXml = row
+          .map((val, cIdx) => {
+            const text = String(val ?? '');
+            if (!text) return '';
+            const ref = `${colRef(cIdx)}${rIdx + 1}`;
+            const num = Number(text);
+            if (text.trim() !== '' && Number.isFinite(num) && /^-?\d+(\.\d+)?$/.test(text.trim())) {
+              return `<c r="${ref}"><v>${text.trim()}</v></c>`;
+            }
+            return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(text)}</t></is></c>`;
+          })
+          .filter(Boolean)
+          .join('');
+        return `<row r="${rIdx + 1}">${cellsXml}</row>`;
+      })
+      .join('');
+    const sheetXml = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+      `<sheetData>${rowsXml}</sheetData>`,
+      '</worksheet>',
+    ].join('');
+    zip.file(`xl/${s.path}`, sheetXml);
+  }
+
+  return await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}

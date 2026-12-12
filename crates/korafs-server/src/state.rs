@@ -1,0 +1,75 @@
+use axum::extract::FromRef;
+use dashmap::DashMap;
+use korafs_core::{config::Config, context::CoreState, sandbox::MountTable};
+use korafs_downloader::hub::DownloaderHub;
+use korafs_fs::webdav::WebDavManager;
+use korafs_media::{hls::HlsManager, subtitle::SubtitleManager, thumb::ThumbManager};
+use sqlx::SqlitePool;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub core: CoreState,
+    pub hls: Arc<HlsManager>,
+    pub thumbs: Arc<ThumbManager>,
+    pub webdav: Arc<WebDavManager>,
+    pub subtitles: Arc<SubtitleManager>,
+    pub downloaders: Arc<DownloaderHub>,
+}
+
+impl AppState {
+    pub fn new(config: Arc<Config>, config_path: PathBuf, db: SqlitePool) -> Self {
+        let core = CoreState {
+            mounts: Arc::new(MountTable::from_config(&config.mounts)),
+            config: config.clone(),
+            config_path,
+            live_config: Arc::new(RwLock::new((*config).clone())),
+            db,
+            dl_dedup: Arc::new(DashMap::new()),
+            task_tokens: Arc::new(DashMap::new()),
+            login_limiter: Arc::new(DashMap::new()),
+            link_limiter: Arc::new(DashMap::new()),
+        };
+        Self {
+            hls: Arc::new(HlsManager::new(config.media.clone())),
+            thumbs: Arc::new(ThumbManager::new(config.media.clone())),
+            webdav: Arc::new(WebDavManager::new()),
+            subtitles: Arc::new(SubtitleManager::new(&config.subtitles)),
+            downloaders: Arc::new(DownloaderHub::new(&config.downloaders)),
+            core,
+        }
+    }
+}
+
+impl FromRef<AppState> for CoreState {
+    fn from_ref(s: &AppState) -> Self {
+        s.core.clone()
+    }
+}
+impl FromRef<AppState> for Arc<HlsManager> {
+    fn from_ref(s: &AppState) -> Self {
+        s.hls.clone()
+    }
+}
+impl FromRef<AppState> for Arc<ThumbManager> {
+    fn from_ref(s: &AppState) -> Self {
+        s.thumbs.clone()
+    }
+}
+impl FromRef<AppState> for Arc<WebDavManager> {
+    fn from_ref(s: &AppState) -> Self {
+        s.webdav.clone()
+    }
+}
+impl FromRef<AppState> for Arc<SubtitleManager> {
+    fn from_ref(s: &AppState) -> Self {
+        s.subtitles.clone()
+    }
+}
+impl FromRef<AppState> for Arc<DownloaderHub> {
+    fn from_ref(s: &AppState) -> Self {
+        s.downloaders.clone()
+    }
+}

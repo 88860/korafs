@@ -1,0 +1,16 @@
+[Unit]
+Description=KoraFS High-Performance File & Media Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=korafs
+WorkingDirectory=/opt/korafs
+ExecStart=/opt/korafs/korafs --config /opt/korafs/config.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

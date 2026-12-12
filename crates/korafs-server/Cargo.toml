@@ -1,0 +1,32 @@
+[package]
+name = "korafs-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "korafs"
+path = "src/main.rs"
+
+[dependencies]
+korafs-core = { path = "../korafs-core" }
+korafs-auth = { path = "../korafs-auth" }
+korafs-fs = { path = "../korafs-fs" }
+korafs-media = { path = "../korafs-media" }
+korafs-office = { path = "../korafs-office" }
+korafs-downloader = { path = "../korafs-downloader" }
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+socket2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+reqwest.workspace = true

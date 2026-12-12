@@ -1,0 +1,20 @@
+[package]
+name = "korafs-downloader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+korafs-core = { path = "../korafs-core" }
+korafs-auth = { path = "../korafs-auth" }
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+chrono.workspace = true
+mime_guess.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+uuid.workspace = true

@@ -1,0 +1,25 @@
+{
+  "name": "korafs-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "artplayer": "^5.4.0",
+    "hls.js": "^1.7.5",
+    "jszip": "^3.10.2",
+    "pdfjs-dist": "^6.5.438",
+    "read-excel-file": "^9.3.25"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "svelte": "^5.60.2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

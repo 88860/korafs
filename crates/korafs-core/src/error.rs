@@ -1,0 +1,64 @@
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("{0}")]
+    Unauthorized(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    TooManyRequests(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, code, msg) = match &self {
+            AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", m.clone()),
+            AppError::Forbidden(m) => (StatusCode::FORBIDDEN, "FORBIDDEN", m.clone()),
+            AppError::NotFound(m) => (StatusCode::NOT_FOUND, "NOT_FOUND", m.clone()),
+            AppError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m.clone()),
+            AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", m.clone()),
+            AppError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", m.clone()),
+            AppError::Internal(m) => {
+                tracing::error!("Internal error sanitized: {}", m);
+                (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "服务器内部处理异常".into())
+            }
+        };
+        (status, Json(json!({ "code": code, "message": msg }))).into_response()
+    }
+}
+
+impl From<sqlx::Error> for AppError {
+    fn from(e: sqlx::Error) -> Self {
+        tracing::error!("SQLite error sanitized: {}", e);
+        AppError::Internal("db_error".into())
+    }
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => AppError::NotFound("目标不存在".into()),
+            std::io::ErrorKind::PermissionDenied => AppError::Forbidden("无访问权限".into()),
+            std::io::ErrorKind::AlreadyExists => AppError::Conflict("目标已存在".into()),
+            _ => {
+                tracing::error!("I/O error sanitized: {}", e);
+                AppError::Internal("io_error".into())
+            }
+        }
+    }
+}

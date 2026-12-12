@@ -1,0 +1,25 @@
+services:
+  korafs:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: korafs
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ../config.yaml:/opt/korafs/config.yaml
+      - ./data:/opt/korafs/data
+      - /mnt/data:/mnt/data
+      - /dev/shm/korafs-hls:/dev/shm/korafs-hls
+
+  onlyoffice:
+    image: onlyoffice/documentserver:latest
+    container_name: korafs-onlyoffice
+    profiles: ["office"]
+    restart: unless-stopped
+    ports:
+      - "8082:80"
+    environment:
+      - JWT_ENABLED=true
+      - JWT_SECRET=CHANGE_ME_OFFICE_JWT_SECRET

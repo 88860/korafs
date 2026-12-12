@@ -1,0 +1,465 @@
+use crate::{jwt, password};
+use axum::{
+    extract::{Path, State},
+    http::HeaderMap,
+    Json,
+};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use korafs_core::context::{extract_client_ip, CoreState};
+use korafs_core::error::AppError;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Serialize)]
+pub struct UserInfo {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub root_dir: String,
+    pub readonly: bool,
+}
+
+pub async fn login(
+    headers: HeaderMap,
+    State(core): State<CoreState>,
+    jar: CookieJar,
+    Json(req): Json<LoginRequest>,
+) -> Result<(CookieJar, Json<UserInfo>), AppError> {
+    let ip = extract_client_ip(&headers);
+    let now = chrono::Utc::now().timestamp();
+    if let Some(entry) = core.login_limiter.get(&ip) {
+        let (fails, since) = *entry.value();
+        if now - since < 300 && fails >= 8 {
+            return Err(AppError::TooManyRequests("登录尝试过于频繁，请 5 分钟后再试".into()));
+        }
+    }
+
+    let row_opt = sqlx::query("SELECT id, username, password_hash, role, root_dir, readonly FROM users WHERE username = ?1")
+        .bind(req.username.trim())
+        .fetch_optional(&core.db)
+        .await?;
+
+    let Some(row) = row_opt else {
+        record_login_failure(&core, &ip, now);
+        return Err(AppError::Unauthorized("用户名或密码错误".into()));
+    };
+
+    let id: i64 = row.get("id");
+    let username: String = row.get("username");
+    let hash: String = row.get("password_hash");
+    let role: String = row.get("role");
+    let root_dir: String = row.get("root_dir");
+    let readonly = row.get::<i64, _>("readonly") != 0 && role != "admin";
+
+    if !password::verify_password(&req.password, &hash) {
+        record_login_failure(&core, &ip, now);
+        return Err(AppError::Unauthorized("用户名或密码错误".into()));
+    }
+
+    core.login_limiter.remove(&ip);
+    let token = jwt::sign_token(id, &username, &role, &hash, &core.config.auth)?;
+    let cookie = Cookie::build(("korafs_token", token))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
+
+    let visible_root = if role == "admin" { root_dir } else { String::new() };
+    Ok((jar.add(cookie), Json(UserInfo { id, username, role, root_dir: visible_root, readonly })))
+}
+
+fn record_login_failure(core: &CoreState, ip: &str, now: i64) {
+    if core.login_limiter.len() > 2048 {
+        core.login_limiter.retain(|_, (_, since)| now - *since < 300);
+    }
+    let mut entry = core.login_limiter.entry(ip.to_string()).or_insert((0, now));
+    if now - entry.1 >= 300 {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+pub async fn logout(jar: CookieJar) -> CookieJar {
+    let removal = Cookie::build(("korafs_token", ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
+    jar.remove(removal)
+}
+
+pub async fn me(user: jwt::AuthUser) -> Json<UserInfo> {
+    let visible_root = if user.is_admin() { user.root_dir } else { String::new() };
+    Json(UserInfo {
+        id: user.user_id,
+        username: user.username,
+        role: user.role,
+        root_dir: visible_root,
+        readonly: user.readonly,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct UpdateAccountRequest {
+    #[serde(default)]
+    pub current_password: Option<String>,
+    pub new_username: Option<String>,
+    pub new_password: Option<String>,
+}
+
+pub async fn update_account(
+    user: jwt::AuthUser,
+    State(core): State<CoreState>,
+    jar: CookieJar,
+    Json(req): Json<UpdateAccountRequest>,
+) -> Result<(CookieJar, Json<UserInfo>), AppError> {
+    let row = sqlx::query("SELECT id, username, password_hash, role, root_dir, readonly FROM users WHERE id = ?1")
+        .bind(user.user_id)
+        .fetch_optional(&core.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
+
+    let old_username: String = row.get("username");
+    let old_hash: String = row.get("password_hash");
+    let role: String = row.get("role");
+    let root_dir: String = row.get("root_dir");
+    let readonly = row.get::<i64, _>("readonly") != 0 && role != "admin";
+    if let Some(cur_pw) = req.current_password.as_deref().filter(|s| !s.is_empty())
+        && !password::verify_password(cur_pw, &old_hash)
+    {
+        return Err(AppError::Unauthorized("当前密码错误".into()));
+    }
+
+    // 非管理员仅允许修改自己的密码，不允许改用户名或其他权限
+    let next_username = if role == "admin" {
+        req.new_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| old_username.clone())
+    } else {
+        old_username.clone()
+    };
+
+    if next_username.len() < 2 {
+        return Err(AppError::BadRequest("用户名长度至少 2 个字符".into()));
+    }
+
+    if next_username != old_username {
+        let dup = sqlx::query("SELECT id FROM users WHERE username = ?1 AND id != ?2")
+            .bind(&next_username)
+            .bind(user.user_id)
+            .fetch_optional(&core.db)
+            .await?;
+        if dup.is_some() {
+            return Err(AppError::BadRequest("该用户名已被占用".into()));
+        }
+    }
+
+    let next_hash = if let Some(new_pw) = req.new_password.as_deref().filter(|s| !s.is_empty()) {
+        if new_pw.len() < 6 {
+            return Err(AppError::BadRequest("新密码长度至少 6 位".into()));
+        }
+        password::hash_password(new_pw).map_err(|e| AppError::Internal(e.to_string()))?
+    } else {
+        old_hash
+    };
+
+    sqlx::query("UPDATE users SET username = ?1, password_hash = ?2 WHERE id = ?3")
+        .bind(&next_username)
+        .bind(&next_hash)
+        .bind(user.user_id)
+        .execute(&core.db)
+        .await?;
+
+    let token = jwt::sign_token(user.user_id, &next_username, &role, &next_hash, &core.config.auth)?;
+    let cookie = Cookie::build(("korafs_token", token))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
+
+    let visible_root = if role == "admin" { root_dir } else { String::new() };
+    Ok((jar.add(cookie), Json(UserInfo { id: user.user_id, username: next_username, role, root_dir: visible_root, readonly })))
+}
+
+#[derive(Serialize)]
+pub struct AdminUserItem {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub root_dir: String,
+    pub readonly: bool,
+    pub created_at: i64,
+}
+
+#[derive(Deserialize)]
+pub struct CreateUserReq {
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_user_role")]
+    pub role: String,
+    #[serde(default)]
+    pub root_dir: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+fn default_user_role() -> String { "user".into() }
+
+#[derive(Deserialize)]
+pub struct AdminUpdateUserReq {
+    pub role: Option<String>,
+    pub root_dir: Option<String>,
+    pub readonly: Option<bool>,
+    pub new_password: Option<String>,
+}
+
+async fn validate_optional_dir(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let meta = tokio::fs::metadata(trimmed)
+        .await
+        .map_err(|_| AppError::BadRequest(format!("目录不存在或无法访问: {}", trimmed)))?;
+    if !meta.is_dir() {
+        return Err(AppError::BadRequest(format!("目标路径不是文件夹: {}", trimmed)));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub async fn list_users(
+    user: jwt::AuthUser,
+    State(core): State<CoreState>,
+) -> Result<Json<Vec<AdminUserItem>>, AppError> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden("仅管理员可查看账号列表".into()));
+    }
+    let rows = sqlx::query("SELECT id, username, role, root_dir, readonly, created_at FROM users ORDER BY id ASC")
+        .fetch_all(&core.db)
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| {
+                let role: String = r.get("role");
+                AdminUserItem {
+                    id: r.get("id"),
+                    username: r.get("username"),
+                    readonly: r.get::<i64, _>("readonly") != 0 && role != "admin",
+                    role,
+                    root_dir: r.get("root_dir"),
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect(),
+    ))
+}
+
+pub async fn create_user(
+    user: jwt::AuthUser,
+    State(core): State<CoreState>,
+    Json(req): Json<CreateUserReq>,
+) -> Result<Json<AdminUserItem>, AppError> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden("仅管理员可创建账号".into()));
+    }
+    let uname = req.username.trim();
+    if uname.len() < 2 {
+        return Err(AppError::BadRequest("用户名长度至少 2 个字符".into()));
+    }
+    if req.password.len() < 6 {
+        return Err(AppError::BadRequest("密码长度至少 6 位".into()));
+    }
+    let dup = sqlx::query("SELECT id FROM users WHERE username = ?1")
+        .bind(uname)
+        .fetch_optional(&core.db)
+        .await?;
+    if dup.is_some() {
+        return Err(AppError::BadRequest("该用户名已存在".into()));
+    }
+    let role = if req.role == "admin" { "admin".to_string() } else { "user".to_string() };
+    let root_dir = validate_optional_dir(&req.root_dir).await?;
+    let readonly = req.readonly && role != "admin";
+    let hash = password::hash_password(&req.password).map_err(|e| AppError::Internal(e.to_string()))?;
+    let now = chrono::Utc::now().timestamp();
+
+    let res = sqlx::query(
+        "INSERT INTO users (username, password_hash, role, root_dir, readonly, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+    )
+    .bind(uname)
+    .bind(&hash)
+    .bind(&role)
+    .bind(&root_dir)
+    .bind(if readonly { 1i64 } else { 0i64 })
+    .bind(now)
+    .execute(&core.db)
+    .await?;
+
+    Ok(Json(AdminUserItem {
+        id: res.last_insert_rowid(),
+        username: uname.to_string(),
+        role,
+        root_dir,
+        readonly,
+        created_at: now,
+    }))
+}
+
+pub async fn admin_update_user(
+    user: jwt::AuthUser,
+    State(core): State<CoreState>,
+    Path(target_id): Path<i64>,
+    Json(req): Json<AdminUpdateUserReq>,
+) -> Result<Json<AdminUserItem>, AppError> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden("仅管理员可修改其他账号权限".into()));
+    }
+    let row = sqlx::query("SELECT id, username, password_hash, role, root_dir, readonly, created_at FROM users WHERE id = ?1")
+        .bind(target_id)
+        .fetch_optional(&core.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
+
+    let username: String = row.get("username");
+    let mut hash: String = row.get("password_hash");
+    let mut role: String = row.get("role");
+    let mut root_dir: String = row.get("root_dir");
+    let mut readonly: bool = row.get::<i64, _>("readonly") != 0;
+    let created_at: i64 = row.get("created_at");
+
+    if let Some(next_role) = req.role {
+        let normalized = if next_role == "admin" { "admin".to_string() } else { "user".to_string() };
+        if target_id == user.user_id && normalized != "admin" {
+            return Err(AppError::BadRequest("不能取消当前登录管理员自身的管理员权限".into()));
+        }
+        role = normalized;
+    }
+    if let Some(dir) = req.root_dir {
+        root_dir = validate_optional_dir(&dir).await?;
+    }
+    if let Some(ro) = req.readonly {
+        readonly = ro;
+    }
+    if role == "admin" {
+        readonly = false;
+    }
+    if let Some(pw) = req.new_password.as_deref().filter(|s| !s.is_empty()) {
+        if pw.len() < 6 {
+            return Err(AppError::BadRequest("新密码长度至少 6 位".into()));
+        }
+        hash = password::hash_password(pw).map_err(|e| AppError::Internal(e.to_string()))?;
+    }
+
+    sqlx::query("UPDATE users SET password_hash = ?1, role = ?2, root_dir = ?3, readonly = ?4 WHERE id = ?5")
+        .bind(&hash)
+        .bind(&role)
+        .bind(&root_dir)
+        .bind(if readonly { 1i64 } else { 0i64 })
+        .bind(target_id)
+        .execute(&core.db)
+        .await?;
+
+    Ok(Json(AdminUserItem { id: target_id, username, role, root_dir, readonly, created_at }))
+}
+
+pub async fn delete_user(
+    user: jwt::AuthUser,
+    State(core): State<CoreState>,
+    Path(target_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden("仅管理员可删除账号".into()));
+    }
+    if target_id == user.user_id {
+        return Err(AppError::BadRequest("不能删除当前登录账号".into()));
+    }
+
+    // 1. 立即终止该用户所有正在运行的后台任务（释放进程/句柄并触发临时目录自动回滚清理）
+    let task_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE user_id = ?1")
+        .bind(target_id)
+        .fetch_all(&core.db)
+        .await
+        .unwrap_or_default();
+    for tid in &task_ids {
+        if let Some((_, tok)) = core.task_tokens.remove(tid) {
+            tok.cancel();
+        }
+    }
+
+    // 2. 查询该用户遗留的分片上传会话，准备彻底清理磁盘临时分片目录
+    let upload_rows = sqlx::query("SELECT id, mount FROM upload_sessions WHERE user_id = ?1")
+        .bind(target_id)
+        .fetch_all(&core.db)
+        .await
+        .unwrap_or_default();
+    let target_root: String = sqlx::query_scalar("SELECT root_dir FROM users WHERE id = ?1")
+        .bind(target_id)
+        .fetch_optional(&core.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    // 3. 在同一事务中原子删除所有关联数据库记录（零数据库残留）
+    let mut tx = core.db.begin().await?;
+    sqlx::query("DELETE FROM shares WHERE created_by = ?1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM direct_tickets WHERE created_by = ?1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM tasks WHERE user_id = ?1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM upload_sessions WHERE user_id = ?1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM users WHERE id = ?1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // 4. 清理该用户未完成分片上传的磁盘临时目录
+    for row in upload_rows {
+        let upload_id: String = row.get("id");
+        let mount_col: String = row.get("mount");
+        let (eff_mount, eff_root) = if let Some(dir) = mount_col.strip_prefix("dir:") {
+            ("root", dir)
+        } else {
+            (mount_col.as_str(), target_root.as_str())
+        };
+        if let Ok((mount, _, _)) = core.mounts.resolve_for_user(eff_mount, "", eff_root, true) {
+            let part_dir = mount.path.join(".korafs_uploads").join(&upload_id);
+            let _ = tokio::fs::remove_dir_all(&part_dir).await;
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub fn detect_image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("png", "image/png"))
+    } else if bytes.len() >= 3 && bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some(("jpg", "image/jpeg"))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("webp", "image/webp"))
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some(("gif", "image/gif"))
+    } else {
+        None
+    }
+}

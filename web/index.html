@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="renderer" content="webkit" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="format-detection" content="telephone=no, email=no, address=no" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta id="meta-theme-color" name="theme-color" content="#090d16" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22lg_bg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2317305c%22%2F%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23070d1c%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22url(%23lg_bg)%22%2F%3E%3Cpath%20d%3D%22M21%2018h6.5v11.8L38.2%2018h8.1L34.2%2031.2%2047%2046h-8.3L27.5%2032.8V46H21V18z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E" />
+    <title>KoraFS</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('korafs_ui');
+          if (!raw) return;
+          var ui = JSON.parse(raw);
+          if (ui && ui.site_title) document.title = ui.site_title;
+          if (ui && ui.site_icon_url) {
+            var lk = document.querySelector('link[rel="icon"]') || document.createElement('link');
+            lk.setAttribute('rel', 'icon');
+            lk.removeAttribute('type');
+            lk.setAttribute('href', ui.site_icon_url);
+            if (!lk.parentNode) document.head.appendChild(lk);
+            var tk = document.querySelector('link[rel="apple-touch-icon"]') || document.createElement('link');
+            tk.setAttribute('rel', 'apple-touch-icon');
+            tk.setAttribute('href', ui.site_icon_url);
+            if (!tk.parentNode) document.head.appendChild(tk);
+          }
+          var s = document.documentElement.style;
+          if (ui && ui.accent_color) s.setProperty('--accent', ui.accent_color);
+          if (ui && ui.bg_color) s.setProperty('--bg-page', ui.bg_color);
+          if (ui && ui.surface_color) s.setProperty('--surface-card', ui.surface_color);
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="min-h-screen antialiased transition-colors duration-200">
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
