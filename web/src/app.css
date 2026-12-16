@@ -1,0 +1,692 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   KoraFS Design System — Minimalist Precision Surface
+   Zero neon glows, zero heavy glassmorphism blobs, 1px hairline architecture.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Motion — fast, crisp, functional */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-pop: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Radii — clean geometric scale */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+
+  /* Light Base Neutral Palette (Porcelain Light) */
+  --bg-page: #f7f8fa;
+  --bg-sidebar: #f1f3f6;
+  --surface-card: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #f1f3f5;
+  --surface-hover: rgba(15, 23, 42, 0.04);
+  --surface-active: rgba(15, 23, 42, 0.075);
+
+  /* Translucent fallback tokens (only active when custom wallpaper is set) */
+  --surface-card-glass: #ffffff;
+  --surface-float-glass: #ffffff;
+  --surface-toolbar-glass: rgba(255, 255, 255, 0.92);
+  --surface-toast: #ffffff;
+
+  /* Hairlines & Borders */
+  --hairline: rgba(15, 23, 42, 0.08);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.20);
+  --glass-border: rgba(15, 23, 42, 0.09);
+  --glass-highlight: rgba(255, 255, 255, 0.7);
+
+  /* Elevation — tight architectural shadows, zero colored glow */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --glass-shadow: var(--shadow-xs);
+  --glass-float-shadow: var(--shadow-lg);
+
+  /* Typography Colors */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-disabled: #94a3b8;
+
+  /* Accent */
+  --accent: #2563eb;
+  --accent-10: rgba(37, 99, 235, 0.10);
+  --accent-12: rgba(37, 99, 235, 0.12);
+  --accent-14: rgba(37, 99, 235, 0.14);
+  --accent-15: rgba(37, 99, 235, 0.15);
+  --accent-25: rgba(37, 99, 235, 0.25);
+  --accent-40: rgba(37, 99, 235, 0.40);
+  --accent-60: rgba(37, 99, 235, 0.60);
+
+  /* Semantic Status Colors */
+  --status-success: #15803d;
+  --status-success-bg: rgba(21, 128, 61, 0.10);
+  --status-warning: #b45309;
+  --status-warning-bg: rgba(180, 83, 9, 0.10);
+  --status-danger: #dc2626;
+  --status-danger-bg: rgba(220, 38, 38, 0.10);
+  --status-info: #1d4ed8;
+  --status-info-bg: rgba(29, 78, 216, 0.10);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+  --scrollbar-thumb-active: rgba(15, 23, 42, 0.40);
+}
+
+:root.dark {
+  color-scheme: dark;
+
+  /* Dark Base Neutral Palette (Carbon Dark) */
+  --bg-page: #0a0b0e;
+  --bg-sidebar: #0f1116;
+  --surface-card: #13151b;
+  --surface-elevated: #1a1d25;
+  --surface-subtle: #1c2029;
+  --surface-hover: rgba(255, 255, 255, 0.045);
+  --surface-active: rgba(255, 255, 255, 0.085);
+
+  --surface-card-glass: #13151b;
+  --surface-float-glass: #181b23;
+  --surface-toolbar-glass: rgba(15, 17, 22, 0.92);
+  --surface-toast: #1a1d25;
+
+  --hairline: rgba(255, 255, 255, 0.08);
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.115);
+  --border-strong: rgba(255, 255, 255, 0.20);
+  --glass-border: rgba(255, 255, 255, 0.09);
+  --glass-highlight: rgba(255, 255, 255, 0.05);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.44);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.58), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --glass-shadow: var(--shadow-xs);
+  --glass-float-shadow: var(--shadow-lg);
+
+  --text-primary: #f3f4f6;
+  --text-secondary: #a1a7b3;
+  --text-muted: #7c8391;
+  --text-disabled: #525866;
+
+  --accent: #3b82f6;
+  --accent-10: rgba(59, 130, 246, 0.10);
+  --accent-12: rgba(59, 130, 246, 0.12);
+  --accent-14: rgba(59, 130, 246, 0.14);
+  --accent-15: rgba(59, 130, 246, 0.15);
+  --accent-25: rgba(59, 130, 246, 0.25);
+  --accent-40: rgba(59, 130, 246, 0.40);
+  --accent-60: rgba(59, 130, 246, 0.60);
+
+  --status-success: #4ade80;
+  --status-success-bg: rgba(74, 222, 128, 0.12);
+  --status-warning: #fbbf24;
+  --status-warning-bg: rgba(251, 191, 36, 0.12);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.12);
+  --status-info: #60a5fa;
+  --status-info-bg: rgba(96, 165, 250, 0.12);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.36);
+}
+
+/* ==========================================================================
+   6 Built-in Enterprise Themes (Redesigned from scratch — 3 Dark, 3 Light)
+   ========================================================================== */
+
+/* 1. Carbon Dark (carbon_dark) */
+:root[data-theme-preset="carbon_dark"] {
+  --bg-page: #09090b;
+  --bg-sidebar: #0e0e11;
+  --surface-card: #131316;
+  --surface-elevated: #1b1b20;
+  --surface-subtle: #1d1d22;
+}
+
+/* 2. Porcelain Light (porcelain_light) */
+:root[data-theme-preset="porcelain_light"] {
+  --bg-page: #fafafa;
+  --bg-sidebar: #f4f4f5;
+  --surface-card: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #f1f2f4;
+}
+
+/* 3. Obsidian Ember (obsidian_ember) */
+:root[data-theme-preset="obsidian_ember"] {
+  --bg-page: #0c0c0e;
+  --bg-sidebar: #111114;
+  --surface-card: #16161a;
+  --surface-elevated: #1f1f25;
+  --surface-subtle: #222229;
+}
+
+/* 4. Slate Mist (slate_mist) */
+:root[data-theme-preset="slate_mist"] {
+  --bg-page: #f1f4f6;
+  --bg-sidebar: #e8edf1;
+  --surface-card: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #eaf0f4;
+}
+
+/* 5. Graphite Indigo (graphite_indigo) */
+:root[data-theme-preset="graphite_indigo"] {
+  --bg-page: #0b0d12;
+  --bg-sidebar: #10131a;
+  --surface-card: #141821;
+  --surface-elevated: #1c212e;
+  --surface-subtle: #1e2432;
+}
+
+/* 6. Warm Linen (warm_linen) */
+:root[data-theme-preset="warm_linen"] {
+  --bg-page: #f6f4ef;
+  --bg-sidebar: #efece4;
+  --surface-card: #fdfcf9;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #efece5;
+  --border-subtle: rgba(41, 37, 36, 0.085);
+  --border-default: rgba(41, 37, 36, 0.13);
+  --hairline: rgba(41, 37, 36, 0.085);
+  --text-primary: #1c1917;
+  --text-secondary: #57534e;
+  --text-muted: #78716c;
+}
+
+/* ==========================================================================
+   Base Document & Typography
+   ========================================================================== */
+
+html {
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  overflow-x: clip;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  overflow-x: clip;
+  overscroll-behavior: none;
+  touch-action: pan-y;
+  background-color: var(--bg-page);
+  background-image: none;
+  color: var(--text-primary);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font-optical-sizing: auto;
+  font-size: 14px;
+  line-height: 1.5;
+  letter-spacing: -0.011em;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  transition: background-color 0.2s var(--ease-standard), color 0.18s var(--ease-standard);
+}
+
+#app {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+button, a, [role="button"] {
+  touch-action: manipulation;
+}
+
+@media (pointer: coarse) {
+  input, textarea, select {
+    font-size: 16px !important;
+  }
+}
+
+h1, h2, h3 {
+  letter-spacing: -0.022em;
+}
+
+code, pre, .font-mono {
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ==========================================================================
+   Subtle Optional Patterns (strictly non-AI, ultra-minimal architectural)
+   ========================================================================== */
+
+:root[data-bg-pattern="dots"] body {
+  background-color: var(--bg-page);
+  background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+:root[data-bg-pattern="grid"] body,
+:root[data-bg-pattern="kora_grid"] body {
+  background-color: var(--bg-page);
+  background-image:
+    linear-gradient(to right, var(--border-subtle) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border-subtle) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+:root[data-bg-pattern="custom"] body {
+  background-color: var(--bg-page);
+  background-image: none;
+}
+:root[data-bg-pattern="custom"] body::before {
+  content: '';
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: var(--bg-lock-h, 100lvh);
+  z-index: 0;
+  pointer-events: none;
+  background-color: var(--bg-page);
+  background-image:
+    linear-gradient(var(--bg-scrim, rgba(10, 11, 14, 0.64)), var(--bg-scrim, rgba(10, 11, 14, 0.64))),
+    var(--bg-custom-image);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  contain: strict;
+  transform: translateZ(0);
+}
+
+/* ==========================================================================
+   Scrollbars
+   ========================================================================== */
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner { background: transparent; }
+*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  min-height: 32px;
+}
+*::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-hover); }
+*::-webkit-scrollbar-thumb:active { background-color: var(--scrollbar-thumb-active); }
+
+@media (pointer: coarse) {
+  * { scrollbar-width: none; }
+  *::-webkit-scrollbar { display: none; width: 0; height: 0; }
+}
+
+/* ==========================================================================
+   Architectural Surface Primitives (Replaces legacy glassmorphism globally)
+   ========================================================================== */
+
+.glass-panel {
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+  transition: background-color 0.16s var(--ease-standard), border-color 0.16s var(--ease-standard), box-shadow 0.16s var(--ease-standard);
+  contain: layout style;
+}
+
+.glass-toolbar {
+  background: transparent;
+  border-bottom: 1px solid transparent;
+  box-shadow: none;
+  transition:
+    background-color 0.22s var(--ease-standard),
+    border-color 0.22s var(--ease-standard),
+    box-shadow 0.22s var(--ease-standard);
+}
+
+.glass-toolbar.is-scrolled {
+  background: color-mix(in srgb, var(--bg-page) 84%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  backdrop-filter: blur(18px) saturate(1.35);
+  border-bottom-color: var(--border-subtle);
+  box-shadow: 0 4px 16px -6px rgba(15, 23, 42, 0.08);
+}
+
+:root.dark .glass-toolbar.is-scrolled {
+  background: color-mix(in srgb, var(--bg-page) 82%, transparent);
+  box-shadow: 0 6px 20px -6px rgba(0, 0, 0, 0.36);
+}
+
+.glass-float {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-lg);
+}
+
+/* Only apply gentle translucent frosted glass when the user explicitly uploads a custom wallpaper */
+:root[data-bg-pattern="custom"] .glass-panel {
+  background: var(--surface-card-glass, var(--surface-card));
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  backdrop-filter: blur(18px) saturate(1.2);
+}
+:root[data-bg-pattern="custom"] .glass-toolbar {
+  background: transparent;
+  border-bottom-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-bg-pattern="custom"] .glass-toolbar.is-scrolled {
+  background: var(--surface-toolbar-glass, color-mix(in srgb, var(--bg-page) 78%, transparent));
+  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  backdrop-filter: blur(20px) saturate(1.3);
+  border-bottom-color: var(--border-subtle);
+}
+:root[data-bg-pattern="custom"] .glass-float {
+  background: var(--surface-float-glass, var(--surface-elevated));
+  -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  backdrop-filter: blur(20px) saturate(1.25);
+}
+
+/* ==========================================================================
+   Core Controls: Buttons, Pills, Inputs, Toasts
+   ========================================================================== */
+
+@layer components {
+  .k-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    line-height: 1;
+    white-space: nowrap;
+    vertical-align: middle;
+    border-radius: var(--radius-md) !important;
+    box-shadow: none;
+    transition: background-color 0.14s var(--ease-standard), border-color 0.14s var(--ease-standard), color 0.14s var(--ease-standard), opacity 0.14s var(--ease-standard);
+  }
+}
+
+span.k-pill {
+  border-radius: var(--radius-sm) !important;
+}
+
+.k-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 500;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  transition: filter 0.14s var(--ease-standard), opacity 0.14s var(--ease-standard);
+}
+.k-btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+.k-btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+
+.k-input {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  transition: border-color 0.15s var(--ease-standard), box-shadow 0.15s var(--ease-standard), background-color 0.15s var(--ease-standard);
+}
+.k-input:hover:not(:focus):not(:disabled) {
+  border-color: var(--border-strong);
+}
+.k-input:focus {
+  background: var(--surface-card);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-15);
+  outline: none;
+}
+.k-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+select.k-input option {
+  background-color: var(--surface-elevated);
+  color: var(--text-primary);
+}
+
+/* Toast Notification — crisp enterprise bar, zero neon glow */
+.k-toast {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  padding: 0.55rem 0.95rem;
+  max-width: min(calc(100vw - 1.5rem), 34rem);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  word-break: break-word;
+  box-shadow: var(--shadow-lg);
+}
+.k-toast-ok {
+  border-color: var(--status-success);
+}
+.k-toast-err {
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+}
+
+/* Tactile Press — subtle, never bouncy */
+.k-tap {
+  transition:
+    background-color 0.14s var(--ease-standard),
+    border-color 0.14s var(--ease-standard),
+    color 0.14s var(--ease-standard),
+    opacity 0.14s var(--ease-standard),
+    transform 0.12s var(--ease-standard);
+}
+.k-tap:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* ==========================================================================
+   Lightweight Functional Animations (GPU-only, 140ms–200ms)
+   ========================================================================== */
+
+@keyframes k-indeterminate {
+  0% { transform: translateX(-100%) scaleX(0.32); }
+  50% { transform: translateX(32%) scaleX(0.58); }
+  100% { transform: translateX(225%) scaleX(0.32); }
+}
+@keyframes k-menu-in {
+  0% { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.98); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes k-fade-in {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+@keyframes k-sheet-up {
+  0% { opacity: 0; transform: translate3d(0, 14px, 0); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes k-pop-in {
+  0% { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.98); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes k-rise-up {
+  0% { opacity: 0; transform: translate3d(0, 8px, 0); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes k-view-enter {
+  0% { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.994); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes k-view-back {
+  0% { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.996); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes k-overlay-in {
+  0% { opacity: 0; transform: scale(0.985); }
+  100% { opacity: 1; transform: none; }
+}
+
+.k-view-enter { animation: k-view-enter 240ms var(--ease-spring) backwards; }
+.k-overlay-in { animation: k-overlay-in 220ms var(--ease-spring) backwards; }
+.k-files-returning .k-files-surface {
+  animation: k-view-back 220ms var(--ease-spring) backwards;
+}
+
+.k-anim-menu { transform-origin: top right; animation: k-menu-in 160ms var(--ease-spring) backwards; }
+.k-anim-backdrop { animation: k-fade-in 180ms var(--ease-standard) both; }
+.k-anim-sheet { animation: k-sheet-up 240ms var(--ease-spring) backwards; }
+@media (min-width: 640px) {
+  .k-anim-sheet { animation: k-pop-in 200ms var(--ease-spring) backwards; }
+}
+.k-anim-rise { animation: k-rise-up 220ms var(--ease-spring) backwards; }
+.k-anim-modal, .k-anim-pop { animation: k-pop-in 200ms var(--ease-spring) backwards; }
+
+.k-loading-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 90;
+  overflow: hidden;
+  pointer-events: none;
+  background: transparent;
+}
+.k-loading-bar::after {
+  content: '';
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: var(--accent);
+  animation: k-indeterminate 1.05s var(--ease-soft) infinite;
+}
+
+@keyframes k-dir-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes k-dir-back {
+  from {
+    opacity: 0;
+    transform: translate3d(-16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.k-dir-enter {
+  animation: k-dir-enter 220ms var(--ease-spring) backwards;
+}
+
+.k-dir-back {
+  animation: k-dir-back 220ms var(--ease-spring) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-view-enter, .k-overlay-in, .k-files-returning .k-files-surface, .k-settings-card, .k-anim-menu, .k-anim-backdrop, .k-anim-sheet, .k-anim-rise, .k-anim-modal, .k-anim-pop, .k-dir-enter, .k-dir-back {
+    animation: none;
+  }
+  .k-tap, .glass-panel, .glass-toolbar, .k-input, .k-cv-row, .k-cv-card {
+    transition: none;
+  }
+}
+
+/* ==========================================================================
+   Performance Containment & Utilities
+   ========================================================================== */
+
+.k-cv-row {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+  transition: background-color 0.12s var(--ease-standard);
+}
+.k-cv-card {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 144px;
+  transition: background-color 0.14s var(--ease-standard), border-color 0.14s var(--ease-standard);
+}
+img[data-thumb-state] {
+  opacity: 0;
+  transition: opacity 0.16s var(--ease-standard);
+}
+img[data-thumb-state="loaded"] {
+  opacity: 1;
+}
+.k-cv-dl-card {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+.k-settings-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  scroll-padding-top: 16px;
+}
+.k-settings-card {
+  contain: layout style;
+  animation: k-view-enter 240ms var(--ease-spring) backwards;
+}
+
+.k-checker-bg {
+  background-image:
+    linear-gradient(45deg, rgba(128, 128, 128, 0.12) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 128, 128, 0.12) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 128, 128, 0.12) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 128, 128, 0.12) 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+}
+
+:root[data-kb-open] .k-kb-hide {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}

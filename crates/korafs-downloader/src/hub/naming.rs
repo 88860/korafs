@@ -1,0 +1,487 @@
+use super::access::sanitize_single_segment;
+use super::DownloaderHub;
+use crate::model::DownloadTask;
+use korafs_core::error::AppError;
+use std::sync::OnceLock;
+
+pub(super) fn shared_probe_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn is_public_probe_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else { return false; };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else { return false; };
+    let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+        return false;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast())
+            }
+            std::net::IpAddr::V6(v6) => {
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local())
+            }
+        };
+    }
+    true
+}
+
+
+pub fn engine_short_suffix(engine: &str) -> &'static str {
+    match engine {
+        "qb" => "-qb",
+        "aria2" => "-aria2",
+        "transmission" => "-tr",
+        "xunlei" => "-xl",
+        _ => "-dl",
+    }
+}
+
+pub(crate) fn has_engine_suffix(name: &str, engine: &str) -> bool {
+    let suffix = engine_short_suffix(engine);
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(suffix) {
+        return true;
+    }
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if lower.ends_with(compound) && trimmed.len() > compound.len() {
+            let stem = &lower[..trimmed.len() - compound.len()];
+            if stem.ends_with(suffix) {
+                return true;
+            }
+        }
+    }
+    if let Some(dot) = trimmed.rfind('.')
+        && dot > 0
+        && dot + 1 < trimmed.len()
+        && is_file_like_ext(&trimmed[dot + 1..])
+    {
+        let stem = &lower[..dot];
+        if stem.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn strip_known_engine_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for sfx in [
+        "-aria2",
+        "-qb",
+        "-tr",
+        "-xl",
+        "-dl",
+        "_qbittorrent",
+        "_transmission",
+        "_aria2",
+        "_迅雷",
+        "_qb",
+        "_tr",
+        "_xl",
+    ] {
+        if let Some(pos) = lower.rfind(sfx) {
+            let after = &trimmed[pos + sfx.len()..];
+            if after.is_empty() || after.starts_with('.') {
+                return format!("{}{}", &trimmed[..pos], after);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_known_file_ext(ext: &str) -> bool {
+    if ext.is_empty() || ext.len() > 7 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "ts" | "m2ts" | "rmvb"
+        | "mp3" | "flac" | "wav" | "aac" | "m4a" | "ogg" | "opus" | "wma"
+        | "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" | "img"
+        | "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "heic" | "avif" | "svg"
+        | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "epub" | "srt" | "ass" | "vtt" | "nfo"
+        | "exe" | "msi" | "dmg" | "pkg" | "deb" | "rpm" | "apk" | "bin" | "torrent"
+    )
+}
+
+fn is_file_like_ext(ext: &str) -> bool {
+    if is_known_file_ext(ext) {
+        return true;
+    }
+    !ext.is_empty()
+        && ext.len() <= 6
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && ext.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// 明确为目录（多文件种子根目录）时：直接在目录名末尾追加 `-qb`/`-aria2`/`-tr`/`-xl`，绝不拆目录名中的点号
+pub(crate) fn append_engine_suffix_for_dir(name: &str, engine: &str) -> String {
+    let suffix = engine_short_suffix(engine);
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return format!("download{suffix}");
+    }
+    if trimmed.to_ascii_lowercase().ends_with(suffix) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+/// 明确为单文件时：将 `-qb`/`-aria2`/`-tr`/`-xl` 插在文件扩展名之前（如 `1.mp3` -> `1-aria2.mp3`、`1.mp4` -> `1-qb.mp4`）
+pub(crate) fn append_engine_suffix_for_file(name: &str, engine: &str) -> String {
+    let suffix = engine_short_suffix(engine);
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return format!("download{suffix}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if lower.ends_with(compound) && trimmed.len() > compound.len() {
+            let stem = &trimmed[..trimmed.len() - compound.len()];
+            if stem.to_ascii_lowercase().ends_with(suffix) {
+                return trimmed.to_string();
+            }
+            return format!("{}{}{}", stem, suffix, &trimmed[trimmed.len() - compound.len()..]);
+        }
+    }
+    if let Some(dot) = trimmed.rfind('.')
+        && dot > 0
+        && dot + 1 < trimmed.len()
+        && is_file_like_ext(&trimmed[dot + 1..])
+    {
+        let stem = &trimmed[..dot];
+        let ext = &trimmed[dot..];
+        if stem.to_ascii_lowercase().ends_with(suffix) {
+            return trimmed.to_string();
+        }
+        return format!("{stem}{suffix}{ext}");
+    }
+    if lower.ends_with(suffix) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+/// 在保留真实文件扩展名的前提下追加下载器短后缀（如 `1.mp3` -> `1-aria2.mp3`，`Movie.2026.x264` -> `Movie.2026.x264-qb`）
+pub fn append_engine_suffix(name: &str, engine: &str) -> String {
+    let suffix = engine_short_suffix(engine);
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return format!("download{suffix}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if lower.ends_with(compound) && trimmed.len() > compound.len() {
+            let stem = &trimmed[..trimmed.len() - compound.len()];
+            if stem.to_ascii_lowercase().ends_with(suffix) {
+                return trimmed.to_string();
+            }
+            return format!("{}{}{}", stem, suffix, &trimmed[trimmed.len() - compound.len()..]);
+        }
+    }
+    if let Some(dot) = trimmed.rfind('.')
+        && dot > 0
+        && dot + 1 < trimmed.len()
+        && is_known_file_ext(&trimmed[dot + 1..])
+    {
+        let stem = &trimmed[..dot];
+        let ext = &trimmed[dot..];
+        if stem.to_ascii_lowercase().ends_with(suffix) {
+            return trimmed.to_string();
+        }
+        return format!("{stem}{suffix}{ext}");
+    }
+    if lower.ends_with(suffix) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+
+pub fn pick_best_engine_for_url(url: &str, enabled: &[&'static str]) -> Result<&'static str, AppError> {
+    if enabled.is_empty() {
+        return Err(AppError::BadRequest("未安装或未启用下载器，请先前往设置配置下载器".into()));
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    let is_xunlei_only = lower.starts_with("thunder://")
+        || lower.starts_with("ed2k://")
+        || lower.starts_with("flashget://")
+        || lower.starts_with("qqdl://");
+    if is_xunlei_only {
+        if enabled.contains(&"xunlei") {
+            return Ok("xunlei");
+        }
+        return Err(AppError::BadRequest(
+            "检测到迅雷/电驴专链，当前仅「迅雷」支持此类链接，请先在设置中启用迅雷".into(),
+        ));
+    }
+
+    let is_bt = lower.starts_with("magnet:")
+        || lower.ends_with(".torrent")
+        || lower.contains(".torrent?");
+    if is_bt {
+        for cand in ["qb", "transmission", "aria2", "xunlei"] {
+            if enabled.contains(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+
+    for cand in ["aria2", "xunlei", "qb", "transmission"] {
+        if enabled.contains(&cand) {
+            return Ok(cand);
+        }
+    }
+    Ok(enabled[0])
+}
+
+pub(crate) fn extract_magnet_hash_pub(url: &str) -> Option<String> {
+    extract_infohash(url)
+}
+
+pub(super) fn extract_infohash(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let idx = lower.find("xt=urn:btih:")?;
+    let rest = &lower[idx + "xt=urn:btih:".len()..];
+    let hash: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    if hash.len() >= 32 { Some(hash) } else { None }
+}
+
+pub(super) fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) fn extract_candidate_name(url: &str, explicit: Option<&str>) -> Option<String> {
+    if let Some(ex) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ex.to_string());
+    }
+    if url.to_ascii_lowercase().starts_with("magnet:") {
+        if let Some(idx) = url.find("dn=") {
+            let raw = &url[idx + 3..];
+            let seg = raw.split('&').next().unwrap_or("");
+            if !seg.is_empty() {
+                let decoded = percent_decode_utf8(&seg.replace('+', " "));
+                if let Some(clean) = sanitize_single_segment(&decoded) {
+                    return Some(clean);
+                }
+            }
+        }
+        return extract_infohash(url).map(|h| format!("magnet_{}", &h[..8.min(h.len())]));
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && let Some(last) = parsed.path_segments().and_then(|mut s| s.next_back())
+        && !last.is_empty()
+    {
+        let decoded = percent_decode_utf8(last);
+        return sanitize_single_segment(&decoded);
+    }
+    None
+}
+
+pub(super) async fn has_cross_engine_conflict(
+    hub: &DownloaderHub,
+    target_engine: &str,
+    hash: Option<&str>,
+    cand_name: Option<&str>,
+    effective_save_dir: &str,
+) -> bool {
+    let cand_norm = cand_name
+        .map(strip_known_engine_suffix)
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if hub.has_recent_other_engine_submission(target_engine, hash, cand_norm.as_deref()) {
+        return true;
+    }
+
+    let enabled = hub.enabled_engines();
+    let enabled_ref = &enabled;
+    let cache_fresh = std::time::Duration::from_secs(120);
+    let probe_timeout = std::time::Duration::from_millis(100);
+    let fetch_other = |eng: &'static str| async move {
+        if eng == target_engine || !enabled_ref.contains(&eng) {
+            return Vec::new();
+        }
+        if let Some(cached) = hub.cached_engine_tasks(eng, cache_fresh) {
+            return cached;
+        }
+        hub.list_engine_resilient(eng, probe_timeout).await
+    };
+    let (o_qb, o_a2, o_tr, o_xl) = tokio::join!(
+        fetch_other("qb"),
+        fetch_other("aria2"),
+        fetch_other("transmission"),
+        fetch_other("xunlei"),
+    );
+    let mut other_tasks: Vec<DownloadTask> = Vec::with_capacity(o_qb.len() + o_a2.len() + o_tr.len() + o_xl.len());
+    other_tasks.extend(o_qb);
+    other_tasks.extend(o_a2);
+    other_tasks.extend(o_tr);
+    other_tasks.extend(o_xl);
+
+    for t in &other_tasks {
+        if let Some(h) = hash
+            && (t.id.eq_ignore_ascii_case(h)
+                || t.info_hash.as_deref().is_some_and(|ih| ih.eq_ignore_ascii_case(h)))
+        {
+            return true;
+        }
+        if let Some(ref cl) = cand_norm {
+            let t_norm = strip_known_engine_suffix(&t.name).to_ascii_lowercase();
+            if !t_norm.is_empty() && t_norm == *cl {
+                return true;
+            }
+        }
+    }
+
+    if let Some(cname) = cand_name
+        && !cname.is_empty()
+        && !effective_save_dir.is_empty()
+    {
+        let base = std::path::Path::new(effective_save_dir);
+        let direct = base.join(cname);
+        let aria_tmp = base.join(format!("{cname}.aria2"));
+        let qb_tmp = base.join(format!("{cname}.!qB"));
+        let part_tmp = base.join(format!("{cname}.part"));
+        if direct.exists() || aria_tmp.exists() || qb_tmp.exists() || part_tmp.exists() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) async fn resolve_collision_rename(
+    hub: &DownloaderHub,
+    target_engine: &str,
+    url: &str,
+    effective_save_dir: &str,
+    explicit_name: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let cand = extract_candidate_name(url, explicit_name.as_deref());
+    let hash = extract_infohash(url);
+    if has_cross_engine_conflict(
+        hub,
+        target_engine,
+        hash.as_deref(),
+        cand.as_deref(),
+        effective_save_dir,
+    )
+    .await
+    {
+        let base_name = cand.unwrap_or_else(|| {
+            hash.as_deref()
+                .map(|h| format!("bt_{}", &h[..8.min(h.len())]))
+                .unwrap_or_else(|| "download".into())
+        });
+        let renamed = append_engine_suffix(&base_name, target_engine);
+        (Some(renamed.clone()), Some(renamed))
+    } else {
+        (explicit_name, None)
+    }
+}
+
+
+pub(super) fn normalize_download_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > 10 && trimmed[..10].eq_ignore_ascii_case("thunder://")
+        && let Some(bytes) = decode_base64(&trimmed[10..])
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        let s = text.strip_prefix("AA").unwrap_or(&text);
+        let clean = s.strip_suffix("ZZ").unwrap_or(s).trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub(super) fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\r' | b'\n' | b'\t' | b'=') {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn decode_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+

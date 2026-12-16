@@ -1,0 +1,580 @@
+import type { FileEntry } from '../api/client';
+import { normalizeLocale, translate, translateError, type Locale } from '../i18n/index.svelte';
+
+type ThemePresetId = 'carbon_dark' | 'porcelain_light' | 'obsidian_ember' | 'slate_mist' | 'graphite_indigo' | 'warm_linen' | 'custom';
+
+export type LoginStyleId = 'focused' | 'split' | 'elevated' | 'clock' | 'minimal';
+
+export function normalizeLoginStyle(raw?: string | null): LoginStyleId {
+  const v = (raw || '').trim().toLowerCase();
+  if (v === 'focused' || v === 'card') return 'focused';
+  if (v === 'split' || v === 'floating') return 'split';
+  if (v === 'elevated' || v === 'centered' || v === 'glass') return 'elevated';
+  if (v === 'clock') return 'clock';
+  if (v === 'minimal') return 'minimal';
+  return 'focused';
+}
+
+interface BuiltinWebIcon {
+  id: string;
+  label: string;
+  labelTw: string;
+  labelEn: string;
+  url: string;
+}
+
+export const BUILTIN_WEB_ICONS: BuiltinWebIcon[] = [
+  { id: 'prism', label: '冰蓝棱镜', labelTw: '冰藍稜鏡', labelEn: 'Ice Prism', url: '/icons/kora-prism.png' },
+  { id: 'halo', label: '晴空云环', labelTw: '晴空雲環', labelEn: 'Sky Halo', url: '/icons/kora-halo.png' },
+  { id: 'ember', label: '熔橙光刃', labelTw: '熔橙光刃', labelEn: 'Ember Blade', url: '/icons/kora-ember.png' },
+  { id: 'jade', label: '青玉菱环', labelTw: '青玉菱環', labelEn: 'Jade Ring', url: '/icons/kora-jade.png' },
+  { id: 'indigo', label: '星曜交环', labelTw: '星曜交環', labelEn: 'Indigo Orbit', url: '/icons/kora-indigo.png' },
+  { id: 'clay', label: '暖陶印记', labelTw: '暖陶印記', labelEn: 'Warm Clay', url: '/icons/kora-clay.png' },
+];
+
+const THEME_WEB_ICONS: Record<Exclude<ThemePresetId, 'custom'>, string> = {
+  carbon_dark: '/icons/kora-prism.png',
+  porcelain_light: '/icons/kora-halo.png',
+  obsidian_ember: '/icons/kora-ember.png',
+  slate_mist: '/icons/kora-jade.png',
+  graphite_indigo: '/icons/kora-indigo.png',
+  warm_linen: '/icons/kora-clay.png',
+};
+
+function getThemeWebIcon(presetId?: string | null): string {
+  const key = (presetId || 'carbon_dark').trim().toLowerCase() as Exclude<ThemePresetId, 'custom'>;
+  return THEME_WEB_ICONS[key] || THEME_WEB_ICONS.carbon_dark;
+}
+
+export function getEffectiveSiteIcon(ui?: Partial<UiConfig> | null): string {
+  const custom = (ui?.site_icon_url || '').trim();
+  return custom || getThemeWebIcon(ui?.theme_preset);
+}
+
+interface ThemePresetDefinition {
+  id: Exclude<ThemePresetId, 'custom'>;
+  nameKey: string;
+  subtitleKey: string;
+  swatches: [string, string, string];
+  web_icon: string;
+  config: Pick<
+    UiConfig,
+    | 'theme_preset'
+    | 'default_theme'
+    | 'accent_color'
+    | 'bg_color'
+    | 'surface_color'
+    | 'bg_pattern'
+    | 'icon_pack'
+    | 'login_style'
+  >;
+}
+
+export const THEME_PRESETS: ThemePresetDefinition[] = [
+  {
+    id: 'carbon_dark',
+    nameKey: 'settings.presetCarbonName',
+    subtitleKey: 'settings.presetCarbonSub',
+    swatches: ['#3b82f6', '#09090b', '#131316'],
+    web_icon: THEME_WEB_ICONS.carbon_dark,
+    config: {
+      theme_preset: 'carbon_dark',
+      default_theme: 'dark',
+      accent_color: '#3b82f6',
+      bg_color: '#09090b',
+      surface_color: '#131316',
+      bg_pattern: '',
+      icon_pack: 'minimal',
+      login_style: 'focused',
+    },
+  },
+  {
+    id: 'porcelain_light',
+    nameKey: 'settings.presetPorcelainName',
+    subtitleKey: 'settings.presetPorcelainSub',
+    swatches: ['#2563eb', '#fafafa', '#ffffff'],
+    web_icon: THEME_WEB_ICONS.porcelain_light,
+    config: {
+      theme_preset: 'porcelain_light',
+      default_theme: 'light',
+      accent_color: '#2563eb',
+      bg_color: '#fafafa',
+      surface_color: '#ffffff',
+      bg_pattern: '',
+      icon_pack: 'minimal',
+      login_style: 'split',
+    },
+  },
+  {
+    id: 'obsidian_ember',
+    nameKey: 'settings.presetObsidianName',
+    subtitleKey: 'settings.presetObsidianSub',
+    swatches: ['#e56b24', '#0c0c0e', '#16161a'],
+    web_icon: THEME_WEB_ICONS.obsidian_ember,
+    config: {
+      theme_preset: 'obsidian_ember',
+      default_theme: 'dark',
+      accent_color: '#e56b24',
+      bg_color: '#0c0c0e',
+      surface_color: '#16161a',
+      bg_pattern: '',
+      icon_pack: 'minimal',
+      login_style: 'minimal',
+    },
+  },
+  {
+    id: 'slate_mist',
+    nameKey: 'settings.presetMistName',
+    subtitleKey: 'settings.presetMistSub',
+    swatches: ['#0f766e', '#f1f4f6', '#ffffff'],
+    web_icon: THEME_WEB_ICONS.slate_mist,
+    config: {
+      theme_preset: 'slate_mist',
+      default_theme: 'light',
+      accent_color: '#0f766e',
+      bg_color: '#f1f4f6',
+      surface_color: '#ffffff',
+      bg_pattern: '',
+      icon_pack: 'minimal',
+      login_style: 'elevated',
+    },
+  },
+  {
+    id: 'graphite_indigo',
+    nameKey: 'settings.presetGraphiteName',
+    subtitleKey: 'settings.presetGraphiteSub',
+    swatches: ['#5e6ad2', '#0b0d12', '#141821'],
+    web_icon: THEME_WEB_ICONS.graphite_indigo,
+    config: {
+      theme_preset: 'graphite_indigo',
+      default_theme: 'dark',
+      accent_color: '#5e6ad2',
+      bg_color: '#0b0d12',
+      surface_color: '#141821',
+      bg_pattern: '',
+      icon_pack: 'minimal',
+      login_style: 'focused',
+    },
+  },
+  {
+    id: 'warm_linen',
+    nameKey: 'settings.presetWarmName',
+    subtitleKey: 'settings.presetWarmSub',
+    swatches: ['#b45309', '#f6f4ef', '#fdfcf9'],
+    web_icon: THEME_WEB_ICONS.warm_linen,
+    config: {
+      theme_preset: 'warm_linen',
+      default_theme: 'light',
+      accent_color: '#b45309',
+      bg_color: '#f6f4ef',
+      surface_color: '#fdfcf9',
+      bg_pattern: '',
+      icon_pack: 'folded',
+      login_style: 'split',
+    },
+  },
+];
+
+export interface UiConfig {
+  language: string;
+  site_title: string;
+  default_theme: 'dark' | 'light';
+  theme_preset: string;
+  accent_color: string;
+  bg_color: string;
+  surface_color: string;
+  bg_pattern: string;
+  bg_custom: string;
+  glass_opacity: number;
+  icon_pack: string;
+  login_style: string;
+  site_icon_url: string;
+  login_badge: string;
+  login_title: string;
+  login_subtitle: string;
+  login_notice: string;
+  login_button_text: string;
+}
+
+export const DEFAULT_UI: UiConfig = {
+  language: 'zh-cn',
+  site_title: 'KoraFS',
+  default_theme: 'dark',
+  theme_preset: 'carbon_dark',
+  accent_color: '#3b82f6',
+  bg_color: '#09090b',
+  surface_color: '#131316',
+  bg_pattern: '',
+  bg_custom: '',
+  glass_opacity: 86,
+  icon_pack: 'minimal',
+  login_style: 'focused',
+  site_icon_url: '',
+  login_badge: 'K',
+  login_title: 'KoraFS',
+  login_subtitle: '',
+  login_notice: '',
+  login_button_text: '登录',
+};
+
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{3}$|^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const n = parseInt(full, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function shiftSurface(rgb: [number, number, number], delta: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v + delta)));
+  return `#${[clamp(rgb[0]), clamp(rgb[1]), clamp(rgb[2])]
+    .map((x) => x.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+class AppStore {
+  user = $state<{ id: number; username: string; role: string; root_dir?: string; readonly?: boolean; allow_hidden?: boolean } | null>(null);
+  activeTab = $state<'files' | 'downloads' | 'settings'>('files');
+  settingsTargetSection = $state<string | null>(null);
+  settingsSection = $state<string>('home');
+  theme = $state<'dark' | 'light'>('dark');
+  ui = $state<UiConfig>({ ...DEFAULT_UI });
+  lang = $derived<Locale>(normalizeLocale(this.ui.language));
+  welcomeNoticeOpen = $state(false);
+  welcomeNoticeShownFor = $state('');
+
+  t = (key: string, vars?: Record<string, string | number>): string => {
+    return translate(this.lang, key, vars);
+  };
+
+  err = (raw?: unknown): string => {
+    const msg =
+      raw instanceof Error
+        ? raw.message
+        : typeof raw === 'string'
+          ? raw
+          : raw && typeof raw === 'object' && 'message' in raw
+            ? String((raw as { message: unknown }).message ?? '')
+            : null;
+    return translateError(this.lang, msg);
+  };
+
+  maybeShowWelcomeNotice(username?: string) {
+    const notice = (this.ui.login_notice || '').trim();
+    if (!notice || !username) return;
+    const key = `${username}::${notice}`;
+    if (this.welcomeNoticeShownFor === key) return;
+    this.welcomeNoticeShownFor = key;
+    this.welcomeNoticeOpen = true;
+  }
+
+  dismissWelcomeNotice() {
+    this.welcomeNoticeOpen = false;
+  }
+
+  toggleQuickTheme() {
+    const nextId = this.theme === 'dark' ? 'porcelain_light' : 'carbon_dark';
+    const preset = THEME_PRESETS.find((p) => p.id === nextId);
+    if (preset) {
+      this.applyUi({ ...preset.config }, { saveCache: true });
+    }
+  }
+
+  applyUi(patch: Partial<UiConfig>, options?: { saveCache?: boolean }) {
+    const merged = { ...DEFAULT_UI, ...this.ui, ...patch };
+    merged.theme_preset = (merged.theme_preset || 'carbon_dark').trim().toLowerCase();
+    merged.bg_pattern = (merged.bg_pattern || '').trim().toLowerCase();
+    const rawOp = Number(merged.glass_opacity);
+    merged.glass_opacity = Number.isFinite(rawOp) ? Math.min(100, Math.max(20, Math.round(rawOp))) : 72;
+    merged.icon_pack = (merged.icon_pack || 'folded').trim().toLowerCase();
+    merged.login_style = normalizeLoginStyle(merged.login_style);
+    this.ui = merged;
+    if (typeof document !== 'undefined') {
+      document.title = this.ui.site_title || 'KoraFS';
+      const loc = normalizeLocale(this.ui.language);
+      document.documentElement.lang = loc === 'zh-tw' ? 'zh-TW' : loc === 'en' ? 'en' : 'zh-CN';
+
+      const preset = this.ui.theme_preset;
+      const loginStyle = normalizeLoginStyle(this.ui.login_style);
+      document.documentElement.setAttribute('data-theme-preset', preset);
+      document.documentElement.setAttribute('data-login-style', loginStyle);
+
+      const rootStyle = document.documentElement.style;
+      const accentRgb = parseHexRgb(this.ui.accent_color) || [10, 132, 255];
+      const accentHex = parseHexRgb(this.ui.accent_color) ? this.ui.accent_color.trim() : '#0a84ff';
+      rootStyle.setProperty('--accent', accentHex);
+      for (const pct of [10, 12, 14, 15, 25, 40, 60] as const) {
+        rootStyle.setProperty(
+          `--accent-${pct}`,
+          `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, ${pct / 100})`
+        );
+      }
+
+      const bgRgb = parseHexRgb(this.ui.bg_color);
+      const bgHex = bgRgb ? this.ui.bg_color.trim() : '';
+      if (bgHex) rootStyle.setProperty('--bg-page', bgHex);
+      else rootStyle.removeProperty('--bg-page');
+
+      const surfRgb = parseHexRgb(this.ui.surface_color);
+      let cardRgb: [number, number, number] = this.ui.default_theme === 'light' ? [255, 255, 255] : [22, 22, 24];
+      if (surfRgb) {
+        cardRgb = surfRgb;
+        const surfHex = this.ui.surface_color.trim();
+        const surfLuma = (0.299 * surfRgb[0] + 0.587 * surfRgb[1] + 0.114 * surfRgb[2]) / 255;
+        rootStyle.setProperty('--surface-card', surfHex);
+        rootStyle.setProperty('--surface-elevated', shiftSurface(surfRgb, surfLuma < 0.5 ? 14 : -6));
+      } else if (bgRgb) {
+        const bgLuma = (0.299 * bgRgb[0] + 0.587 * bgRgb[1] + 0.114 * bgRgb[2]) / 255;
+        const derivedCard = bgLuma < 0.55 ? shiftSurface(bgRgb, 18) : '#ffffff';
+        cardRgb = parseHexRgb(derivedCard) || [255, 255, 255];
+        rootStyle.setProperty('--surface-card', derivedCard);
+        rootStyle.setProperty('--surface-elevated', bgLuma < 0.55 ? shiftSurface(bgRgb, 28) : '#ffffff');
+      } else {
+        rootStyle.removeProperty('--surface-card');
+        rootStyle.removeProperty('--surface-elevated');
+      }
+
+      const effectiveRgb = surfRgb || bgRgb;
+      let isLightSurface = this.ui.default_theme === 'light';
+      if (effectiveRgb) {
+        const effLuma = (0.299 * effectiveRgb[0] + 0.587 * effectiveRgb[1] + 0.114 * effectiveRgb[2]) / 255;
+        isLightSurface = effLuma >= 0.56;
+      }
+      this.theme = isLightSurface ? 'light' : 'dark';
+      document.documentElement.classList.toggle('dark', !isLightSurface);
+      if (bgRgb) {
+        const bgLuma2 = (0.299 * bgRgb[0] + 0.587 * bgRgb[1] + 0.114 * bgRgb[2]) / 255;
+        rootStyle.setProperty('--bg-sidebar', shiftSurface(bgRgb, bgLuma2 < 0.55 ? 6 : -6));
+      } else {
+        rootStyle.removeProperty('--bg-sidebar');
+      }
+      if (effectiveRgb) {
+        rootStyle.setProperty('--text-primary', isLightSurface ? '#0f172a' : '#f3f4f6');
+        rootStyle.setProperty('--text-secondary', isLightSurface ? '#475569' : '#a1a7b3');
+        rootStyle.setProperty('--text-muted', isLightSurface ? '#64748b' : '#7c8391');
+        rootStyle.setProperty('--hairline', isLightSurface ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.08)');
+        rootStyle.setProperty('--border-subtle', isLightSurface ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.075)');
+        rootStyle.setProperty('--border-default', isLightSurface ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.115)');
+        rootStyle.setProperty('--border-strong', isLightSurface ? 'rgba(15, 23, 42, 0.20)' : 'rgba(255, 255, 255, 0.20)');
+        rootStyle.setProperty('--surface-subtle', isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.055)');
+        rootStyle.setProperty('--surface-hover', isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.045)');
+        rootStyle.setProperty('--surface-active', isLightSurface ? 'rgba(15, 23, 42, 0.075)' : 'rgba(255, 255, 255, 0.085)');
+      } else {
+        for (const prop of ['--text-primary', '--text-secondary', '--text-muted', '--hairline', '--border-subtle', '--border-default', '--border-strong', '--surface-subtle', '--surface-hover', '--surface-active']) {
+          rootStyle.removeProperty(prop);
+        }
+      }
+
+      const pat = (this.ui.bg_pattern || '').trim().toLowerCase();
+      const customUrl = (this.ui.bg_custom || '').trim();
+      const activePat = pat === 'custom' && !customUrl ? '' : pat;
+      document.documentElement.setAttribute('data-bg-pattern', activePat);
+      const toolbarRgb = bgRgb || cardRgb;
+      const unifiedAlpha = (Math.min(100, Math.max(20, Number(this.ui.glass_opacity) || 72)) / 100).toFixed(2);
+      rootStyle.setProperty(
+        '--surface-card-glass',
+        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${unifiedAlpha})`
+      );
+      rootStyle.setProperty(
+        '--surface-float-glass',
+        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${unifiedAlpha})`
+      );
+      rootStyle.setProperty(
+        '--surface-toolbar-glass',
+        `rgba(${toolbarRgb[0]}, ${toolbarRgb[1]}, ${toolbarRgb[2]}, ${unifiedAlpha})`
+      );
+      rootStyle.setProperty(
+        '--surface-toast',
+        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${unifiedAlpha})`
+      );
+      rootStyle.setProperty(
+        '--glass-border',
+        isLightSurface ? 'rgba(255, 255, 255, 0.54)' : 'rgba(255, 255, 255, 0.12)'
+      );
+      rootStyle.setProperty(
+        '--glass-highlight',
+        isLightSurface ? 'rgba(255, 255, 255, 0.76)' : 'rgba(255, 255, 255, 0.11)'
+      );
+      rootStyle.setProperty(
+        '--bg-scrim',
+        isLightSurface ? 'rgba(245, 247, 252, 0.66)' : 'rgba(8, 10, 14, 0.62)'
+      );
+      if (activePat === 'custom' && customUrl) {
+        const safeCssUrl = customUrl.replace(/["\\]/g, '');
+        rootStyle.setProperty('--bg-custom-image', `url("${safeCssUrl}")`);
+      } else {
+        rootStyle.removeProperty('--bg-custom-image');
+      }
+
+      document
+        .getElementById('meta-theme-color')
+        ?.setAttribute('content', bgHex || (isLightSurface ? '#f2f2f7' : '#000000'));
+
+      const effectiveIcon = getEffectiveSiteIcon(this.ui);
+      let fav = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      if (!fav) {
+        fav = document.createElement('link');
+        fav.rel = 'icon';
+        document.head.appendChild(fav);
+      }
+      if (effectiveIcon.startsWith('data:image/svg+xml')) fav.type = 'image/svg+xml';
+      else fav.removeAttribute('type');
+      fav.href = effectiveIcon;
+
+      let touch = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+      if (!touch) {
+        touch = document.createElement('link');
+        touch.rel = 'apple-touch-icon';
+        document.head.appendChild(touch);
+      }
+      touch.href = effectiveIcon;
+    }
+
+    if (options?.saveCache && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('korafs_ui', JSON.stringify(this.ui));
+      } catch {}
+    }
+  }
+
+  currentMount = $state('root');
+  currentPath = $state('');
+  entries = $state<FileEntry[]>([]);
+  backHandler: (() => boolean) | null = null;
+  backPrompt = $state('');
+  activeDocument = $state<{ mount: string; path: string } | null>(null);
+  activeImage = $state<{ mount: string; path: string; name: string; list?: Array<{ mount: string; path: string; name: string }>; index?: number } | null>(null);
+  activePopover = $state<'none' | 'add' | 'topmenu' | 'ctx' | 'blankctx' | 'more'>('none');
+  mediaPlaying = $state(false);
+  bottomBarActive = $state(false);
+  taskSheetOpen = $state(false);
+  dismissedJobIds = $state<Set<string>>(new Set());
+  dismissJob(id: string) {
+    if (!this.dismissedJobIds.has(id)) {
+      this.dismissedJobIds = new Set([...this.dismissedJobIds, id]);
+    }
+  }
+  // 目录列表与滚动位置内存缓存（LRU 64 条）：进入子目录再返回上级时零延迟秒开，后台静默校验变更
+  private dirCache = new Map<string, { entries: FileEntry[]; ts: number }>();
+  private dirScrollCache = new Map<string, number>();
+  settingsCache: any = null;
+  dlStatusesCache: Record<string, any> | null = null;
+  xunleiAuthCache: any = null;
+  dlTasksCache: any[] | null = null;
+  dlEnginesCache: string[] | null = null;
+  dlDefaultsCache: { qb: string; aria2: string; transmission: string; xunlei: string } | null = null;
+
+  private dirKey(mount: string, path: string): string {
+    return `${mount}::${path}`;
+  }
+
+  getDirCache(mount: string, path: string): FileEntry[] | null {
+    const key = this.dirKey(mount, path);
+    const hit = this.dirCache.get(key);
+    if (!hit) return null;
+    // LRU 刷新
+    this.dirCache.delete(key);
+    this.dirCache.set(key, hit);
+    return hit.entries;
+  }
+
+  setDirCache(mount: string, path: string, entries: FileEntry[]) {
+    const key = this.dirKey(mount, path);
+    if (this.dirCache.has(key)) this.dirCache.delete(key);
+    else if (this.dirCache.size >= 64) {
+      const oldest = this.dirCache.keys().next().value;
+      if (oldest !== undefined) this.dirCache.delete(oldest);
+    }
+    this.dirCache.set(key, { entries, ts: Date.now() });
+  }
+
+  invalidateDirCache(mount?: string, path?: string) {
+    if (mount === undefined) {
+      this.dirCache.clear();
+      return;
+    }
+    if (path !== undefined) {
+      this.dirCache.delete(this.dirKey(mount, path));
+      return;
+    }
+    const prefix = `${mount}::`;
+    for (const k of [...this.dirCache.keys()]) {
+      if (k.startsWith(prefix)) this.dirCache.delete(k);
+    }
+  }
+
+  saveDirScroll(mount: string, path: string, top: number) {
+    this.dirScrollCache.set(this.dirKey(mount, path), Math.max(0, top));
+  }
+
+  getDirScroll(mount: string, path: string): number {
+    return this.dirScrollCache.get(this.dirKey(mount, path)) ?? 0;
+  }
+
+  clearAllPageCaches() {
+    this.dirCache.clear();
+    this.dirScrollCache.clear();
+    this.settingsCache = null;
+    this.dlStatusesCache = null;
+    this.dlTasksCache = null;
+    this.dlEnginesCache = null;
+    this.dlDefaultsCache = null;
+  }
+
+  buildRouteHash(): string {
+    if (this.activeTab === 'downloads') return '#/downloads';
+    if (this.activeTab === 'settings') {
+      const sec = (this.settingsSection || '').trim();
+      return sec && sec !== 'home' ? `#/settings/${encodeURIComponent(sec)}` : '#/settings';
+    }
+    const params = new URLSearchParams();
+    if (this.currentMount && this.currentMount !== 'root') {
+      params.set('mount', this.currentMount);
+    }
+    if (this.currentPath) {
+      params.set('path', this.currentPath);
+    }
+    const qs = params.toString();
+    return qs ? `#/files?${qs}` : '#/files';
+  }
+
+  restoreFromHash(rawHash: string): boolean {
+    const clean = (rawHash || '').replace(/^#/, '').trim();
+    if (!clean) return false;
+    const [rawRoute, rawQuery = ''] = clean.split('?');
+    const route = rawRoute.replace(/^\/+/, '');
+    if (route === 'downloads') {
+      this.activeTab = 'downloads';
+      return true;
+    }
+    if (route === 'settings' || route.startsWith('settings/')) {
+      this.activeTab = 'settings';
+      const sec = route.includes('/') ? decodeURIComponent(route.slice('settings/'.length)) : 'home';
+      this.settingsSection = sec || 'home';
+      this.settingsTargetSection = sec && sec !== 'home' ? sec : null;
+      return true;
+    }
+    if (route === 'files' || route === '') {
+      const qs = new URLSearchParams(rawQuery);
+      const mount = qs.get('mount');
+      const path = qs.get('path');
+      this.activeTab = 'files';
+      if (mount) this.currentMount = mount;
+      if (path) this.currentPath = path;
+      return Boolean(mount || path);
+    }
+    return false;
+  }
+
+  private navLayerSeq = 0;
+
+  /** 在用户真实点击/手势中压入一层浏览器历史，保证移动端与 PC 端严格逐级返回不被浏览器跳过 */
+  pushNavLayer(tag = 'layer') {
+    if (!this.user || typeof window === 'undefined') return;
+    try {
+      this.navLayerSeq += 1;
+      window.history.pushState({ kfsLayer: true, tag, seq: this.navLayerSeq }, '');
+    } catch {}
+  }
+}
+export const appStore = new AppStore();

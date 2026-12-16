@@ -1,0 +1,282 @@
+use super::DownloaderHub;
+use korafs_auth::jwt::AuthUser;
+use korafs_core::context::CoreState;
+use korafs_core::error::AppError;
+
+pub fn user_effective_root(core: &CoreState, user: &AuthUser) -> Option<std::path::PathBuf> {
+    if user.is_admin() {
+        return None;
+    }
+    let raw = if !user.root_dir.trim().is_empty() {
+        std::path::PathBuf::from(user.root_dir.trim())
+    } else {
+        core.mounts.list_mounts().into_iter().next()?.path
+    };
+    Some(std::fs::canonicalize(&raw).unwrap_or(raw))
+}
+
+pub fn path_within_root(path: &std::path::Path, root: &std::path::Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let check_path = if path.exists() {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        let mut cursor = path;
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !cursor.exists() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            let Some(parent) = cursor.parent() else {
+                return false;
+            };
+            cursor = parent;
+        }
+        let mut rebuilt = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+        for seg in tail.into_iter().rev() {
+            rebuilt.push(seg);
+        }
+        rebuilt
+    };
+    check_path.starts_with(&root_canon)
+}
+
+pub(super) fn strip_root_display(path: &std::path::Path, root: &std::path::Path) -> String {
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let p_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    p_canon
+        .strip_prefix(&root_canon)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+pub async fn verify_task_access(
+    core: &CoreState,
+    hub: &DownloaderHub,
+    user: &AuthUser,
+    engine: &str,
+    id: &str,
+) -> Result<(), AppError> {
+    let Some(root) = user_effective_root(core, user) else {
+        return Ok(());
+    };
+    let tasks = match engine {
+        "qb" => hub.qb()?.list().await.unwrap_or_default(),
+        "aria2" => hub.aria2()?.list().await.unwrap_or_default(),
+        "transmission" => hub.transmission()?.list().await.unwrap_or_default(),
+        "xunlei" => hub.xunlei()?.list().await.unwrap_or_default(),
+        _ => return Err(AppError::BadRequest("未知下载引擎".into())),
+    };
+    let matched = tasks
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AppError::Forbidden("无权访问权限目录之外的下载任务".into()))?;
+    if !path_within_root(std::path::Path::new(&matched.save_path), &root) {
+        return Err(AppError::Forbidden("无权访问权限目录之外的下载任务".into()));
+    }
+    Ok(())
+}
+
+
+pub(super) fn resolve_user_save_path(core: &CoreState, user: &AuthUser, requested: Option<&str>) -> Result<Option<String>, AppError> {
+    let req_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+    let Some(root_canon) = user_effective_root(core, user) else {
+        return Ok(req_trimmed.map(String::from));
+    };
+    let Some(raw) = req_trimmed else {
+        return Ok(Some(root_canon.to_string_lossy().into_owned()));
+    };
+    if raw == "/" || raw == "." {
+        return Ok(Some(root_canon.to_string_lossy().into_owned()));
+    }
+    let raw_path = std::path::Path::new(raw);
+    if raw_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(AppError::Forbidden("下载保存路径不允许包含上级目录跳转".into()));
+    }
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        root_canon.join(raw_path)
+    };
+    if !path_within_root(&candidate, &root_canon) {
+        return Err(AppError::Forbidden("无权将下载任务保存到权限目录之外".into()));
+    }
+    let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    Ok(Some(resolved.to_string_lossy().into_owned()))
+}
+
+
+pub(crate) fn make_meta_stage_dir(base_dir: &str, prefix: &str) -> Option<std::path::PathBuf> {
+    let base = base_dir.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let dir = std::path::Path::new(base)
+        .join(".korafs-meta")
+        .join(format!("{prefix}_{nanos}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// 清理隐藏暂存目录（并在 `.korafs-meta` 为空时一并清理）
+pub(crate) fn cleanup_meta_stage_dir(stage_dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(stage_dir);
+    if let Some(parent) = stage_dir.parent()
+        && parent.file_name().and_then(|n| n.to_str()) == Some(".korafs-meta")
+    {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+fn normalize_protected_roots(roots: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for r in roots {
+        if r.as_os_str().is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x| x == r) {
+            out.push(r.clone());
+        }
+        if let Ok(c) = std::fs::canonicalize(r)
+            && !out.iter().any(|x| x == &c)
+        {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_strictly_inside_protected(target: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    if target.as_os_str().is_empty() || roots.is_empty() {
+        return false;
+    }
+    // 解析已有路径或最近已存在祖先的真实路径，防止通过软链接/.. 越界删除
+    let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+            && let Ok(cp) = std::fs::canonicalize(parent)
+        {
+            return cp.join(name);
+        }
+        target.to_path_buf()
+    });
+    for root in roots {
+        if target == root || resolved == *root || root.starts_with(target) || root.starts_with(&resolved) {
+            return false;
+        }
+    }
+    roots.iter().any(|root| {
+        (target.starts_with(root) && target != root)
+            || (resolved.starts_with(root) && resolved != *root)
+    })
+}
+
+/// 同步执行一次零残留清理：删除目标文件/目录、`.aria2`/`.!qB`/`.part` 临时控制文件，并逐级回收变空的任务父目录（绝不触碰受保护根目录）
+pub(crate) fn zero_residue_cleanup_once(
+    targets: &[std::path::PathBuf],
+    protected_roots: &[std::path::PathBuf],
+) {
+    let roots = normalize_protected_roots(protected_roots);
+    if roots.is_empty() {
+        return;
+    }
+    let mut parents_to_prune: Vec<std::path::PathBuf> = Vec::new();
+    for target in targets {
+        if !is_strictly_inside_protected(target, &roots) {
+            continue;
+        }
+        for sfx in [".aria2", ".!qB", ".part"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{}", target.display(), sfx));
+            if is_strictly_inside_protected(&sidecar, &roots)
+                && let Ok(m) = std::fs::symlink_metadata(&sidecar)
+            {
+                if m.is_dir() && !m.file_type().is_symlink() {
+                    let _ = std::fs::remove_dir_all(&sidecar);
+                } else {
+                    let _ = std::fs::remove_file(&sidecar);
+                }
+            }
+        }
+        if let Ok(m) = std::fs::symlink_metadata(target) {
+            if m.is_dir() && !m.file_type().is_symlink() {
+                let _ = std::fs::remove_dir_all(target);
+            } else {
+                let _ = std::fs::remove_file(target);
+            }
+        }
+        if let Some(parent) = target.parent() {
+            parents_to_prune.push(parent.to_path_buf());
+        }
+    }
+    // 从深到浅回收空目录（包含空的 `.korafs-meta`），严格止步于 protected_roots 之前
+    parents_to_prune.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    parents_to_prune.dedup();
+    for start in parents_to_prune {
+        let mut cur = start.as_path();
+        while is_strictly_inside_protected(cur, &roots) {
+            if std::fs::remove_dir(cur).is_err() {
+                break;
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+}
+
+/// 异步三段式零残留补清（0ms / 350ms / 1200ms）：不阻塞删除接口返回，并兜底清除下载器释放文件句柄后残留的 `.aria2`/`.!qB`/`.part` 与空目录
+pub(crate) fn spawn_zero_residue_cleanup(
+    targets: Vec<std::path::PathBuf>,
+    protected_roots: Vec<std::path::PathBuf>,
+) {
+    if targets.is_empty() || protected_roots.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for delay_ms in [0u64, 350, 1200] {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let t = targets.clone();
+            let r = protected_roots.clone();
+            let _ = tokio::task::spawn_blocking(move || zero_residue_cleanup_once(&t, &r)).await;
+        }
+    });
+}
+
+
+pub(crate) fn sanitize_rel_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." || s.contains('\0') {
+            return None;
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+pub(crate) fn sanitize_single_segment(raw: &str) -> Option<String> {
+    let s = raw.replace(['/', '\\', '\0'], " ").trim().to_string();
+    if s.is_empty() || s == "." || s == ".." {
+        None
+    } else {
+        Some(s)
+    }
+}
+
