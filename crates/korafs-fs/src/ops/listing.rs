@@ -360,6 +360,50 @@ pub async fn toggle_hidden(
 }
 
 
+/// 在线保存乐观锁校验：核对毫秒级版本令牌或秒级修改时间，外部变更/删除时返回结构化 409 STALE_VERSION
+pub async fn verify_optimistic_lock(
+    full: &std::path::Path,
+    expected_version: Option<&str>,
+    expected_mtime: Option<i64>,
+) -> Result<(), AppError> {
+    let exp_ver = expected_version
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty());
+    if exp_ver.is_none() && expected_mtime.is_none() {
+        return Ok(());
+    }
+    match tokio::fs::metadata(full).await {
+        Ok(meta) => {
+            let (cur_ver, cur_mtime, cur_size) = korafs_core::http_stream::file_version_info(&meta);
+            let stale = if let Some(ev) = exp_ver {
+                cur_ver != ev
+            } else if let Some(em) = expected_mtime {
+                cur_mtime != em
+            } else {
+                false
+            };
+            if stale {
+                return Err(AppError::StaleVersion {
+                    message: "文件已在其他终端被修改，已拦截保存以防止覆盖".into(),
+                    current_version: Some(cur_ver),
+                    current_mtime: Some(cur_mtime),
+                    current_size: Some(cur_size),
+                    deleted: false,
+                });
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(AppError::StaleVersion {
+            message: "原文件已被其他终端删除，已拦截保存以防止误覆盖".into(),
+            current_version: None,
+            current_mtime: None,
+            current_size: None,
+            deleted: true,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub async fn read_text(user: AuthUser, State(core): State<CoreState>, Query(q): Query<ListQuery>) -> Result<Json<serde_json::Value>, AppError> {
     let (_, full, clean_rel) = core.mounts.resolve_for_user(&q.mount, &q.path, &user.root_dir, user.readonly, user.can_access_hidden())?;
     if !user.can_access_hidden() && korafs_core::sandbox::has_hidden_segment(&clean_rel) {
@@ -371,8 +415,8 @@ pub async fn read_text(user: AuthUser, State(core): State<CoreState>, Query(q): 
     }
     let bytes = tokio::fs::read(&full).await?;
     let content = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-    Ok(Json(serde_json::json!({ "content": content, "mtime": mtime, "size": meta.len() })))
+    let (version, mtime, size) = korafs_core::http_stream::file_version_info(&meta);
+    Ok(Json(serde_json::json!({ "content": content, "mtime": mtime, "size": size, "version": version })))
 }
 
 pub async fn save_text(user: AuthUser, State(core): State<CoreState>, Json(req): Json<SaveTextPayload>) -> Result<Json<serde_json::Value>, AppError> {
@@ -383,13 +427,8 @@ pub async fn save_text(user: AuthUser, State(core): State<CoreState>, Json(req):
     if clean_rel.is_empty() || full.is_dir() {
         return Err(AppError::BadRequest("保存目标必须是有效文件路径".into()));
     }
-    if let Some(expected) = req.expected_mtime
-        && let Ok(meta) = tokio::fs::metadata(&full).await
-    {
-        let actual = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-        if actual != expected {
-            return Err(AppError::Conflict("文件已在外部被修改，请刷新后重试".into()));
-        }
+    if !req.force {
+        verify_optimistic_lock(&full, req.expected_version.as_deref(), req.expected_mtime).await?;
     }
     let tmp = full.with_file_name(format!(".korafs_tmp_txt_{}", uuid::Uuid::new_v4().simple()));
     if let Err(e) = tokio::fs::write(&tmp, req.content.as_bytes()).await {
@@ -404,10 +443,47 @@ pub async fn save_text(user: AuthUser, State(core): State<CoreState>, Json(req):
     core.emit_fs_change(&full);
     crate::stream::purge_shares_for_path(&core.db, &mount.name, &clean_rel, &user.root_dir).await;
     let meta = tokio::fs::metadata(&full).await?;
-    let new_mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (version, new_mtime, size) = korafs_core::http_stream::file_version_info(&meta);
     Ok(Json(serde_json::json!({
         "ok": true,
         "mtime": new_mtime,
-        "size": meta.len(),
+        "size": size,
+        "version": version,
     })))
+}
+
+#[cfg(test)]
+mod optimistic_lock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn optimistic_lock_detects_concurrent_modification_and_deletion() {
+        let dir = std::env::temp_dir().join(format!("korafs_optlock_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "v1").unwrap();
+        let (v1, m1, _) = korafs_core::http_stream::file_version_info(&std::fs::metadata(&file).unwrap());
+
+        assert!(verify_optimistic_lock(&file, Some(&v1), Some(m1)).await.is_ok());
+
+        std::fs::write(&file, "v2-updated-content").unwrap();
+        let err = verify_optimistic_lock(&file, Some(&v1), None).await.unwrap_err();
+        match err {
+            AppError::StaleVersion { deleted, current_version, current_size, .. } => {
+                assert!(!deleted);
+                assert_ne!(current_version.as_deref(), Some(v1.as_str()));
+                assert_eq!(current_size, Some(18));
+            }
+            other => panic!("expected StaleVersion, got {other:?}"),
+        }
+
+        std::fs::remove_file(&file).unwrap();
+        let err_del = verify_optimistic_lock(&file, Some(&v1), None).await.unwrap_err();
+        match err_del {
+            AppError::StaleVersion { deleted, .. } => assert!(deleted),
+            other => panic!("expected StaleVersion(deleted=true), got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

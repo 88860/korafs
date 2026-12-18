@@ -20,12 +20,41 @@ pub enum AppError {
     BadRequest(String),
     #[error("{0}")]
     TooManyRequests(String),
+    #[error("{message}")]
+    StaleVersion {
+        message: String,
+        current_version: Option<String>,
+        current_mtime: Option<i64>,
+        current_size: Option<u64>,
+        deleted: bool,
+    },
     #[error("{0}")]
     Internal(String),
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        if let AppError::StaleVersion {
+            message,
+            current_version,
+            current_mtime,
+            current_size,
+            deleted,
+        } = self
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "STALE_VERSION",
+                    "message": message,
+                    "current_version": current_version,
+                    "current_mtime": current_mtime,
+                    "current_size": current_size,
+                    "deleted": deleted,
+                })),
+            )
+                .into_response();
+        }
         let (status, code, msg) = match &self {
             AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", m.clone()),
             AppError::Forbidden(m) => (StatusCode::FORBIDDEN, "FORBIDDEN", m.clone()),
@@ -33,6 +62,7 @@ impl IntoResponse for AppError {
             AppError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m.clone()),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", m.clone()),
             AppError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", m.clone()),
+            AppError::StaleVersion { message, .. } => (StatusCode::CONFLICT, "STALE_VERSION", message.clone()),
             AppError::Internal(m) => {
                 tracing::error!("Internal error sanitized: {}", m);
                 (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "服务器内部处理异常".into())

@@ -12,6 +12,18 @@ use tokio_util::io::ReaderStream;
 /// 流式传输缓冲区大小（256 KiB），大幅减少系统调用并显著提升在线视频 Range 播放吞吐
 pub const STREAM_READ_BUFFER_SIZE: usize = 256 * 1024;
 
+/// 统一生成基于毫秒级修改时间与字节大小的文件乐观锁版本标识
+pub fn file_version_info(meta: &std::fs::Metadata) -> (String, i64, u64) {
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let mtime_ms = dur.map(|d| d.as_millis()).unwrap_or(0);
+    let mtime_sec = dur.map(|d| d.as_secs() as i64).unwrap_or(0);
+    let size = meta.len();
+    (format!("{mtime_ms}:{size}"), mtime_sec, size)
+}
+
 pub fn build_content_disposition(filename: &str, as_attachment: bool) -> String {
     const ATTR_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
@@ -98,6 +110,13 @@ pub async fn serve_file_optimal_for_user(
         if is_active {
             rb = rb.header("Content-Security-Policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
         }
+        if let Ok(meta) = tokio::fs::metadata(&full).await {
+            let (ver, mtime_sec, _) = file_version_info(&meta);
+            rb = rb
+                .header("X-Korafs-Version", &ver)
+                .header("X-Korafs-Mtime", mtime_sec.to_string())
+                .header(header::ETAG, format!("\"{ver}\""));
+        }
         return rb.body(Body::empty()).map_err(|e| AppError::Internal(e.to_string()));
     }
     serve_path_with_range(&full, method, headers, as_attachment).await
@@ -165,6 +184,7 @@ pub async fn serve_path_with_range(
     }
     let content_len = if file_size == 0 { 0 } else { end.saturating_sub(start) + 1 };
     let is_active = !as_attachment && is_active_web_mime(&mime);
+    let (version_tok, mtime_sec, _) = file_version_info(&meta);
     let mut builder = Response::builder()
         .status(if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
         .header(header::CONTENT_TYPE, mime)
@@ -173,6 +193,9 @@ pub async fn serve_path_with_range(
         .header(header::CONTENT_LENGTH, content_len)
         .header("X-Accel-Buffering", "no")
         .header("X-Content-Type-Options", "nosniff")
+        .header("X-Korafs-Version", &version_tok)
+        .header("X-Korafs-Mtime", mtime_sec.to_string())
+        .header(header::ETAG, format!("\"{version_tok}\""))
         .header(
             header::CACHE_CONTROL,
             if as_attachment { "private, no-transform" } else { "private, max-age=3600, no-transform" },

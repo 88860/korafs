@@ -5,7 +5,8 @@ mod transfer;
 use serde::{Deserialize, Serialize};
 
 pub use listing::{
-    get_disk_usage, invalidate_dir_cache_for, list_dir, mkdir, read_text, rename, save_text, toggle_hidden,
+    get_disk_usage, invalidate_dir_cache_for, list_dir, mkdir, read_text, rename, save_text,
+    toggle_hidden, verify_optimistic_lock,
 };
 pub use properties::get_properties;
 pub use transfer::{copy_item, delete_batch, delete_item, move_item, transfer_batch};
@@ -83,7 +84,17 @@ pub struct BatchTransferPayload {
 
 
 #[derive(Deserialize)]
-pub struct SaveTextPayload { pub mount: String, pub path: String, pub content: String, pub expected_mtime: Option<i64> }
+pub struct SaveTextPayload {
+    pub mount: String,
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub expected_mtime: Option<i64>,
+    #[serde(default)]
+    pub force: bool,
+}
 
 
 #[derive(Deserialize)]

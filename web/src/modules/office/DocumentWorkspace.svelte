@@ -4,7 +4,9 @@
   import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
   import { api } from '../../shared/api/client';
   import { appStore } from '../../shared/stores/app.svelte';
+  import { formatShortcut } from '../../shared/utils/shortcuts';
   import ActivitySpinner from '../../shared/components/ActivitySpinner.svelte';
+  import StaleVersionConfirm from './StaleVersionConfirm.svelte';
 
   let { mount, path, onClose }: { mount: string; path: string; onClose?: () => void } = $props();
 
@@ -62,6 +64,17 @@
   let saving = $state(false);
   let saveState = $state<'idle' | 'reconnecting' | 'verified' | 'error'>('idle');
   let saveMessage = $state('');
+
+  // 在线保存乐观锁基线版本 & 冲突确认弹窗状态
+  let baseVersion = $state<string | null>(null);
+  let baseMtime = $state(0);
+  let baseSize = $state(0);
+  let staleConflict = $state<{
+    currentVersion: string | null;
+    currentMtime: number | null;
+    currentSize: number | null;
+    deleted: boolean;
+  } | null>(null);
 
   // OnlyOffice 可选模式
   let useOnlyOffice = $state(false);
@@ -185,13 +198,21 @@
   async function fetchRawBytes(): Promise<ArrayBuffer> {
     const res = await fetch(
       `/api/v1/fs/raw?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}`,
-      { credentials: 'include' }
+      { credentials: 'include', cache: 'no-store' }
     );
     if (!res.ok) {
       const body = await res.json().catch(() => ({ error: res.statusText }));
       throw new Error(body.error || body.message || `HTTP ${res.status}`);
     }
-    return res.arrayBuffer();
+    const verHdr = res.headers.get('X-Korafs-Version') || res.headers.get('ETag')?.replace(/^"|"$/g, '') || null;
+    const mtimeHdr = Number(res.headers.get('X-Korafs-Mtime') || '0');
+    const buf = await res.arrayBuffer();
+    if (!isDestroyed) {
+      baseVersion = verHdr;
+      baseMtime = Number.isFinite(mtimeHdr) && mtimeHdr > 0 ? mtimeHdr : 0;
+      baseSize = buf.byteLength;
+    }
+    return buf;
   }
 
   async function loadBuiltInDocument() {
@@ -223,11 +244,14 @@
     }
 
     if (kind === 'markdown' || kind === 'text') {
-      const res = await api<{ content: string }>(
+      const res = await api<{ content: string; mtime?: number; size?: number; version?: string }>(
         `/fs/text?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}`
       );
       if (isDestroyed) return;
       textContent = res.content ?? '';
+      baseVersion = res.version || null;
+      baseMtime = typeof res.mtime === 'number' ? res.mtime : 0;
+      baseSize = typeof res.size === 'number' ? res.size : new TextEncoder().encode(textContent).byteLength;
       return;
     }
 
@@ -706,11 +730,27 @@
     return new Promise((r) => setTimeout(r, Math.min(8000, 800 * 2 ** (attempt - 1))));
   }
 
+  function buildConflictCopyPath(): string {
+    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    const dot = fileName.lastIndexOf('.');
+    const hasExt = dot > 0 && dot < fileName.length - 1;
+    const stem = hasExt ? fileName.slice(0, dot) : fileName;
+    const suffixExt = hasExt ? fileName.slice(dot) : '';
+    const d = new Date();
+    const stamp = `${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
+    const copyName = `${stem} (${appStore.t('doc.conflictCopyTag')} ${stamp})${suffixExt}`;
+    return dir ? `${dir}/${copyName}` : copyName;
+  }
+
   /**
-   * 断线自动重连 + 服务端真实落盘字节数与修改时间双重校验保存
+   * 断线自动重连 + 乐观锁版本防覆盖 + 服务端真实落盘字节数与修改时间双重校验保存
    */
-  async function saveWithReconnect() {
+  async function saveWithReconnect(opts?: { force?: boolean; targetPath?: string }) {
     if (saving || isReadonly) return;
+    const isCopySave = Boolean(opts?.targetPath);
+    const targetPath = opts?.targetPath || path;
+    const force = Boolean(opts?.force);
+
     saving = true;
     saveState = 'idle';
     saveMessage = appStore.t('doc.saving');
@@ -725,6 +765,14 @@
       return;
     }
 
+    const qs = new URLSearchParams({ mount, path: targetPath });
+    if (force) {
+      qs.set('force', '1');
+    } else if (!isCopySave) {
+      if (baseVersion) qs.set('expected_version', baseVersion);
+      else if (baseMtime > 0) qs.set('expected_mtime', String(baseMtime));
+    }
+
     const maxAttempts = 8;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
@@ -735,17 +783,31 @@
           await fetch('/api/v1/auth/me', { credentials: 'include' }).catch(() => {});
         }
 
-        const res = await fetch(
-          `/api/v1/fs/raw-save?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}`,
-          {
-            method: 'PUT',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: new Blob([payload as any]),
-          }
-        );
+        const res = await fetch(`/api/v1/fs/raw-save?${qs.toString()}`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: new Blob([payload as any]),
+        });
 
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 409) {
+          const errJson = await res.json().catch(() => ({}));
+          if (errJson?.code === 'STALE_VERSION') {
+            saving = false;
+            saveState = 'error';
+            saveMessage = errJson.message || appStore.t('doc.staleTitle');
+            staleConflict = {
+              currentVersion: errJson.current_version ?? null,
+              currentMtime: typeof errJson.current_mtime === 'number' ? errJson.current_mtime : null,
+              currentSize: typeof errJson.current_size === 'number' ? errJson.current_size : null,
+              deleted: Boolean(errJson.deleted),
+            };
+            return;
+          }
+          throw new Error(`FATAL:${errJson.message || errJson.error || res.statusText}`);
+        }
+
+        if (res.status === 401 || res.status === 403 || res.status === 400) {
           const errJson = await res.json().catch(() => ({}));
           throw new Error(`FATAL:${errJson.message || errJson.error || res.statusText}`);
         }
@@ -755,16 +817,25 @@
           throw new Error(errJson.message || errJson.error || `HTTP ${res.status}`);
         }
 
-        const verify = (await res.json()) as { ok?: boolean; size?: number; mtime?: number };
+        const verify = (await res.json()) as { ok?: boolean; size?: number; mtime?: number; version?: string };
         if (!verify?.ok || typeof verify.size !== 'number' || verify.size !== payload.byteLength) {
           throw new Error(appStore.t('office.saveVerifyRetry'));
         }
 
+        staleConflict = null;
         dirty = false;
         saving = false;
         saveState = 'verified';
-        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        saveMessage = appStore.t('doc.saveVerified', { size: fmtSize(verify.size), time: timeStr });
+        if (isCopySave) {
+          const copyName = targetPath.split('/').pop() || targetPath;
+          saveMessage = appStore.t('doc.staleCopySaved', { name: copyName });
+        } else {
+          if (verify.version) baseVersion = verify.version;
+          if (typeof verify.mtime === 'number') baseMtime = verify.mtime;
+          baseSize = verify.size;
+          const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          saveMessage = appStore.t('doc.saveVerified', { size: fmtSize(verify.size), time: timeStr });
+        }
         return;
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e ?? '');
@@ -784,6 +855,32 @@
         saveMessage = appStore.t('doc.reconnectingSave', { n: attempt + 1 });
         await waitForOnlineOrBackoff(attempt);
       }
+    }
+  }
+
+  async function handleStaleSaveCopy() {
+    staleConflict = null;
+    await saveWithReconnect({ targetPath: buildConflictCopyPath() });
+  }
+
+  async function handleStaleForceOverwrite() {
+    staleConflict = null;
+    await saveWithReconnect({ force: true });
+  }
+
+  async function handleStaleReloadLatest() {
+    staleConflict = null;
+    loading = true;
+    error = '';
+    try {
+      await loadBuiltInDocument();
+      dirty = false;
+      saveState = 'idle';
+      saveMessage = '';
+    } catch (e: unknown) {
+      error = appStore.err(e);
+    } finally {
+      loading = false;
     }
   }
 
@@ -819,15 +916,41 @@
   }
 
   function onWindowKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && discardConfirm) {
-      e.preventDefault();
-      e.stopPropagation();
-      discardConfirm = null;
-      return;
+    if (e.key === 'Escape') {
+      if (staleConflict && !saving) {
+        e.preventDefault();
+        e.stopPropagation();
+        staleConflict = null;
+        return;
+      }
+      if (discardConfirm) {
+        e.preventDefault();
+        e.stopPropagation();
+        discardConfirm = null;
+        return;
+      }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && editMode && !useOnlyOffice) {
       e.preventDefault();
-      saveWithReconnect();
+      void saveWithReconnect();
+      return;
+    }
+    if (kind === 'pdf' && (e.ctrlKey || e.metaKey)) {
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        stepPdfZoom(0.2);
+        return;
+      }
+      if (e.key === '-') {
+        e.preventDefault();
+        stepPdfZoom(-0.2);
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        pdfZoom = 'fit';
+        return;
+      }
     }
     if (!editMode && kind === 'slide' && slides.length > 1) {
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
@@ -846,6 +969,11 @@
   }
 
   const docBackHandler = () => {
+    if (staleConflict && !saving) {
+      staleConflict = null;
+      appStore.pushNavLayer('doc-stay');
+      return true;
+    }
     if (discardConfirm) {
       discardConfirm = null;
       appStore.pushNavLayer('doc-stay');
@@ -1112,8 +1240,9 @@
           {#if !useOnlyOffice}
             <button
               type="button"
-              onclick={saveWithReconnect}
+              onclick={() => void saveWithReconnect()}
               disabled={saving}
+              title={`${appStore.t('common.save')} (${formatShortcut('save')})`}
               class="k-pill k-tap h-8 rounded-full bg-[var(--accent)] px-4 font-medium text-white shadow hover:brightness-110 disabled:opacity-50"
             >{saving ? appStore.t('doc.savingShort') : appStore.t('common.save')}</button>
           {/if}
@@ -1445,4 +1574,20 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if staleConflict}
+  <StaleVersionConfirm
+    {fileName}
+    {baseMtime}
+    {baseSize}
+    remoteMtime={staleConflict.currentMtime}
+    remoteSize={staleConflict.currentSize}
+    remoteDeleted={staleConflict.deleted}
+    busy={saving}
+    onSaveCopy={() => void handleStaleSaveCopy()}
+    onForceOverwrite={() => void handleStaleForceOverwrite()}
+    onReloadLatest={() => void handleStaleReloadLatest()}
+    onCancel={() => { if (!saving) staleConflict = null; }}
+  />
 {/if}

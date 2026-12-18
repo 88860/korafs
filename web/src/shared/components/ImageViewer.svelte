@@ -543,12 +543,26 @@
 
   function onWindowKeyDown(e: KeyboardEvent) {
     if (!active || appStore.welcomeNoticeOpen) return;
-    if (e.key === 'ArrowLeft' && canPrev) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      appStore.activeImage = null;
+    } else if (e.key === 'ArrowLeft' && canPrev) {
       e.preventDefault();
       animateToSlide(-1);
     } else if (e.key === 'ArrowRight' && canNext) {
       e.preventDefault();
       animateToSlide(1);
+    } else if ((e.metaKey || e.ctrlKey) && (e.key === '+' || e.key === '=')) {
+      e.preventDefault();
+      imgScale = Math.min(4, Math.round((imgScale + 0.35) * 100) / 100);
+    } else if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+      e.preventDefault();
+      const next = Math.max(1, Math.round((imgScale - 0.35) * 100) / 100);
+      if (next <= 1) resetImgTransform(true);
+      else imgScale = next;
+    } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
+      e.preventDefault();
+      resetImgTransform(true);
     }
   }
 

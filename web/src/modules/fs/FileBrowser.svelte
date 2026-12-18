@@ -8,12 +8,15 @@
   import { lazyThumb, abortPendingThumbs, resumePendingThumbs, evictThumbCache } from '../../shared/actions/thumb';
   import { portal } from '../../shared/actions/portal';
   import { copyText } from '../../shared/utils/clipboard';
+  import { formatShortcut, hasPrimaryMod, isEditableTarget, isMacPlatform } from '../../shared/utils/shortcuts';
+  import { createDndAutoScroller } from '../../shared/utils/useDndScrolling';
   import FileIcon from '../../shared/components/FileIcon.svelte';
   import TopMenuButton from '../../shared/components/TopMenuButton.svelte';
   import UserAvatar from '../../shared/components/UserAvatar.svelte';
   import ActivitySpinner from '../../shared/components/ActivitySpinner.svelte';
   import MediaPlayer from '../player/MediaPlayer.svelte';
   import ArchiveModal from './ArchiveModal.svelte';
+  import DragLayer from './DragLayer.svelte';
 
   type SortKey = 'name' | 'mtime' | 'size';
 
@@ -52,6 +55,7 @@
     selectMode = false;
     playingPath = null;
     archivePath = null;
+    inlineRename = null;
     diskInfo = null;
     appStore.resetSession();
   }
@@ -73,11 +77,40 @@
   let suppressNextClick = false;
   let ignoreWindowClickUntil = 0;
 
-  // 鼠标拖拽框选范围
+  // 鼠标拖拽框选范围 & 边缘自动滚屏
   let entriesSurfaceEl = $state<HTMLElement | null>(null);
   let isScrolled = $state(false);
-  let marqueeStart: { x: number; y: number; additive: boolean; base: Set<string> } | null = null;
+  let marqueeStart: {
+    x: number;
+    y: number;
+    startScrollTop: number;
+    lastClientX: number;
+    lastClientY: number;
+    additive: boolean;
+    base: Set<string>;
+  } | null = null;
   let marqueeBox = $state<{ left: number; top: number; width: number; height: number } | null>(null);
+
+  // 原地重命名状态（支持 IME 组合输入保护与主文件名智能选区）
+  let inlineRename = $state<{
+    path: string;
+    mount: string;
+    oldName: string;
+    isDir: boolean;
+    value: string;
+    busy: boolean;
+  } | null>(null);
+  let inlineRenameComposing = false;
+  let inlineRenameInputEl = $state<HTMLInputElement | null>(null);
+  const isMac = isMacPlatform();
+
+  const dndScroller = createDndAutoScroller(() => entriesSurfaceEl, {
+    edgeSize: 72,
+    maxSpeed: 22,
+    onScrollTick: () => {
+      if (marqueeStart) updateMarqueeSelection(marqueeStart.lastClientX, marqueeStart.lastClientY);
+    },
+  });
 
 
   // 右键 / 长按菜单 & PC 空白处右键菜单 & 磨砂输入弹窗
@@ -532,6 +565,7 @@
     loadDirAbort?.abort();
     const ctrl = new AbortController();
     loadDirAbort = ctrl;
+    if (isSwitch) inlineRename = null;
     if (!silent) exitSelectMode();
 
     const cached = !opts?.force ? appStore.getDirCache(appStore.currentMount, path) : null;
@@ -883,24 +917,29 @@
   function onSurfacePointerDown(e: PointerEvent) {
     if (e.pointerType !== 'mouse' || e.button !== 0) return;
     if ((e.target as HTMLElement)?.closest('.glass-toolbar, [data-entry-path], button, input, a, textarea, select')) return;
-    if (inputModal || deleteModal || shareModal || playingPath || archivePath || conflictModal || compressModal) return;
+    if (inlineRename || inputModal || deleteModal || shareModal || playingPath || archivePath || conflictModal || compressModal) return;
     suppressNextClick = false;
     marqueeStart = {
       x: e.clientX,
       y: e.clientY,
+      startScrollTop: entriesSurfaceEl?.scrollTop || 0,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
       additive: e.ctrlKey || e.metaKey || e.shiftKey,
       base: new Set(selected),
     };
   }
 
-  function onWindowPointerMove(e: PointerEvent) {
+  function updateMarqueeSelection(clientX: number, clientY: number) {
     if (!marqueeStart) return;
-    const dx = e.clientX - marqueeStart.x;
-    const dy = e.clientY - marqueeStart.y;
+    const scrollDelta = (entriesSurfaceEl?.scrollTop || 0) - marqueeStart.startScrollTop;
+    const anchorY = marqueeStart.y - scrollDelta;
+    const dx = clientX - marqueeStart.x;
+    const dy = clientY - anchorY;
     if (!marqueeBox && Math.hypot(dx, dy) < 6) return;
 
-    const left = Math.min(marqueeStart.x, e.clientX);
-    const top = Math.min(marqueeStart.y, e.clientY);
+    const left = Math.min(marqueeStart.x, clientX);
+    const top = Math.min(anchorY, clientY);
     const width = Math.abs(dx);
     const height = Math.abs(dy);
     marqueeBox = { left, top, width, height };
@@ -922,7 +961,18 @@
     }
   }
 
+  function onWindowPointerMove(e: PointerEvent) {
+    if (!marqueeStart) return;
+    marqueeStart.lastClientX = e.clientX;
+    marqueeStart.lastClientY = e.clientY;
+    updateMarqueeSelection(e.clientX, e.clientY);
+    if (marqueeBox) {
+      dndScroller.updatePointer(e.clientX, e.clientY);
+    }
+  }
+
   function onWindowPointerUp() {
+    dndScroller.stop();
     if (!marqueeStart) return;
     const hadBox = marqueeBox !== null;
     marqueeStart = null;
@@ -1231,9 +1281,34 @@
   let dragOutEntry: FileEntry | null = null;
   let dragPayload = $state<{ sessionId: string; mount: string; paths: string[] } | null>(null);
   let dropHoverTarget = $state<string | null>(null);
+  let dropHoverLabel = $state<string | null>(null);
+  let dragVisual = $state<{
+    active: boolean;
+    x: number;
+    y: number;
+    primaryName: string;
+    primaryIsDir: boolean;
+    primaryMime: string;
+    count: number;
+  }>({ active: false, x: 0, y: 0, primaryName: '', primaryIsDir: false, primaryMime: '', count: 1 });
+  let transparentDragImg: HTMLCanvasElement | null = null;
+
+  function getTransparentDragImage(): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null;
+    if (!transparentDragImg) {
+      const c = document.createElement('canvas');
+      c.width = 1;
+      c.height = 1;
+      transparentDragImg = c;
+    }
+    return transparentDragImg;
+  }
 
   function onEntryDragStart(e: DragEvent, entry: FileEntry) {
-    if (!e.dataTransfer) return;
+    if (!e.dataTransfer || inlineRename) {
+      e.preventDefault();
+      return;
+    }
     internalDragging = true;
     internalDropHandled = false;
     dragOutEntry = entry;
@@ -1247,28 +1322,48 @@
           mount: (entry as any).mount || appStore.currentMount,
           paths: dragPaths,
         };
+    dragVisual = {
+      active: true,
+      x: e.clientX,
+      y: e.clientY,
+      primaryName: entry.name,
+      primaryIsDir: entry.is_dir,
+      primaryMime: entry.mime,
+      count: dragPaths.length,
+    };
     e.dataTransfer.effectAllowed = isReadonly ? 'copy' : 'copyMove';
     try {
       e.dataTransfer.setData('application/x-korafs-drag', JSON.stringify({ sessionId: dragSessionId, count: dragPaths.length }));
       // 不设置 DownloadURL，避免 Edge 在 HTTP 下拦截报“无法下载，已阻止”；改为拖出窗口松手即触发下载
       e.dataTransfer.setData('text/plain', dragPaths.length > 1 ? appStore.t('fs.dragItems', { name: entry.name, n: dragPaths.length }) : entry.name);
-      if (dragPaths.length > 1 && typeof document !== 'undefined') {
-        const badge = document.createElement('div');
-        badge.textContent = appStore.t('fs.moveItems', { n: dragPaths.length });
-        badge.style.cssText = 'position:fixed;top:-9999px;left:-9999px;padding:6px 12px;border-radius:999px;background:#0a84ff;color:#fff;font-size:12px;font-weight:600;box-shadow:0 8px 20px rgba(0,0,0,0.28);pointer-events:none;';
-        document.body.appendChild(badge);
-        e.dataTransfer.setDragImage(badge, 14, 14);
-        requestAnimationFrame(() => badge.remove());
+      const blank = getTransparentDragImage();
+      if (blank) {
+        e.dataTransfer.setDragImage(blank, 0, 0);
       }
     } catch {}
   }
 
+  function onWindowDragOver(e: DragEvent) {
+    if (internalDragging) {
+      if (e.clientX > 0 || e.clientY > 0) {
+        dragVisual.x = e.clientX;
+        dragVisual.y = e.clientY;
+        dndScroller.updatePointer(e.clientX, e.clientY);
+      }
+    } else if (isDraggingOver) {
+      dndScroller.updatePointer(e.clientX, e.clientY);
+    }
+  }
+
   function onEntryDragEnd(e: DragEvent) {
+    dndScroller.stop();
     const target = dragOutEntry;
     const handledInternally = internalDropHandled;
     dragOutEntry = null;
     dragPayload = null;
     dropHoverTarget = null;
+    dropHoverLabel = null;
+    dragVisual.active = false;
     internalDragging = false;
     internalDropHandled = false;
     if (!target || handledInternally) return;
@@ -1293,12 +1388,18 @@
     return movable;
   }
 
-  function onDirDragOver(e: DragEvent, targetDir: string, hoverKey: string) {
+  function onDirDragOver(e: DragEvent, targetDir: string, hoverKey: string, label?: string) {
     if (!canDropIntoDir(targetDir)) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     dropHoverTarget = hoverKey;
+    dropHoverLabel = label || (targetDir ? targetDir.split('/').pop() || targetDir : appStore.t('fs.allFiles'));
+    if (e.clientX > 0 || e.clientY > 0) {
+      dragVisual.x = e.clientX;
+      dragVisual.y = e.clientY;
+      dndScroller.updatePointer(e.clientX, e.clientY);
+    }
   }
 
   function onDirDragLeave(e: DragEvent, hoverKey: string) {
@@ -1307,9 +1408,11 @@
     const rel = e.relatedTarget as Node | null;
     if (cur && rel && cur.contains(rel)) return;
     dropHoverTarget = null;
+    dropHoverLabel = null;
   }
 
   function onDirDrop(e: DragEvent, targetDir: string) {
+    dndScroller.stop();
     if (!canDropIntoDir(targetDir) || !dragPayload) return;
     e.preventDefault();
     e.stopPropagation();
@@ -1317,6 +1420,8 @@
     internalDropHandled = true;
     dragPayload = null;
     dropHoverTarget = null;
+    dropHoverLabel = null;
+    dragVisual.active = false;
     void requestTransferWithConflictCheck('move', snap.mount, appStore.currentMount, targetDir, snap.paths, false);
   }
 
@@ -1533,11 +1638,50 @@
     };
   }
 
+  /**
+   * 原地重命名默认选区计算（对齐 Cloudreve useInlineRename 边界规则）：
+   * 1) 文件夹（即使含点如 v1.1.1）全选；
+   * 2) 隐藏文件（以 `.` 开头，如 .env / .gitignore / .env.local）全选；
+   * 3) 普通文件仅选中最后一个 `.` 之前的主文件名（不选后缀）。
+   */
+  function getRenameSelectionRange(name: string, isDir: boolean): [number, number] {
+    if (isDir || name.startsWith('.')) return [0, name.length];
+    const dot = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) return [0, dot];
+    return [0, name.length];
+  }
+
+  function applyRenameSelection(node: HTMLInputElement, isDir: boolean) {
+    const [start, end] = getRenameSelectionRange(node.value, isDir);
+    node.setSelectionRange(start, end);
+  }
+
+  function focusRenameInput(node: HTMLInputElement, isDir: boolean) {
+    requestAnimationFrame(() => {
+      node.focus();
+      node.scrollIntoView({ block: 'nearest' });
+      applyRenameSelection(node, isDir);
+    });
+  }
+
   function renamePath(oldPath: string, explicitMount?: string) {
     closePopovers();
-    appStore.pushNavLayer('fs-input');
     const targetMount = resolveMountForPath(oldPath, explicitMount);
     const oldName = oldPath.split('/').pop() || '';
+    const hit = sortedEntries.find((ent) => ent.path === oldPath) || appStore.entries.find((ent) => ent.path === oldPath);
+    if (hit) {
+      inlineRenameComposing = false;
+      inlineRename = {
+        path: oldPath,
+        mount: targetMount,
+        oldName,
+        isDir: hit.is_dir,
+        value: oldName,
+        busy: false,
+      };
+      return;
+    }
+    appStore.pushNavLayer('fs-input');
     inputModal = {
       title: appStore.t('common.rename'),
       placeholder: appStore.t('fs.renamePlaceholder'),
@@ -1554,6 +1698,157 @@
         await refreshCurrent();
       },
     };
+  }
+
+  function cancelInlineRename() {
+    inlineRenameComposing = false;
+    inlineRename = null;
+  }
+
+  async function commitInlineRename() {
+    const cur = inlineRename;
+    if (!cur || cur.busy || inlineRenameComposing) return;
+    const newName = cur.value.trim();
+    if (!newName || newName === cur.oldName) {
+      inlineRename = null;
+      return;
+    }
+    if (newName === '.' || newName === '..' || /[/\\\0]/.test(newName)) {
+      showNotice(appStore.t('fs.inlineRenameInvalid'), 'err');
+      requestAnimationFrame(() => inlineRenameInputEl?.focus());
+      return;
+    }
+    inlineRename = { ...cur, busy: true };
+    const dir = cur.path.includes('/') ? cur.path.slice(0, cur.path.lastIndexOf('/')) : '';
+    const to = dir ? `${dir}/${newName}` : newName;
+    try {
+      await api('/fs/rename', { method: 'POST', body: JSON.stringify({ mount: cur.mount, from: cur.path, to }) });
+      evictThumbCache(cur.mount, [cur.path, to]);
+      if (selected.has(cur.path)) {
+        const next = new Set(selected);
+        next.delete(cur.path);
+        next.add(to);
+        selected = next;
+      }
+      if (inlineRename?.path === cur.path) inlineRename = null;
+      await refreshCurrent(true);
+    } catch (err: unknown) {
+      showNotice(appStore.err(err) || appStore.t('common.actionFailed'), 'err');
+      if (inlineRename?.path === cur.path) {
+        inlineRename = { ...inlineRename, busy: false };
+        requestAnimationFrame(() => {
+          if (inlineRenameInputEl) {
+            inlineRenameInputEl.focus();
+            applyRenameSelection(inlineRenameInputEl, cur.isDir);
+          }
+        });
+      }
+    }
+  }
+
+  function inferClipboardExt(mime: string): string {
+    const low = (mime || '').toLowerCase().split(';')[0].trim();
+    const map: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/avif': 'avif',
+      'image/bmp': 'bmp',
+      'image/svg+xml': 'svg',
+      'text/plain': 'txt',
+      'text/markdown': 'md',
+      'application/pdf': 'pdf',
+      'application/json': 'json',
+      'video/mp4': 'mp4',
+      'audio/mpeg': 'mp3',
+    };
+    return map[low] || 'bin';
+  }
+
+  function buildClipboardUploadItems(files: File[]): Array<{ file: File; relPath: string }> {
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    const usedNames = new Set<string>();
+    const items: Array<{ file: File; relPath: string }> = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const rawName = (f.name || '').trim();
+      const genericScreenshot =
+        !rawName ||
+        /^(image|blob|paste|pasted|screenshot)(\.[a-z0-9]{1,5})?$/i.test(rawName);
+      let finalName = rawName;
+      if (genericScreenshot) {
+        const ext = (rawName.includes('.') ? rawName.split('.').pop() : '') || inferClipboardExt(f.type);
+        const suffix = files.length > 1 ? `_${i + 1}` : '';
+        finalName = `clipboard_${stamp}${suffix}.${ext}`;
+      }
+      if (usedNames.has(finalName)) {
+        const dot = finalName.lastIndexOf('.');
+        const stem = dot > 0 ? finalName.slice(0, dot) : finalName;
+        const ext = dot > 0 ? finalName.slice(dot) : '';
+        let n = 2;
+        while (usedNames.has(`${stem}_${n}${ext}`)) n += 1;
+        finalName = `${stem}_${n}${ext}`;
+      }
+      usedNames.add(finalName);
+      const namedFile = finalName === f.name ? f : new File([f], finalName, { type: f.type, lastModified: f.lastModified || Date.now() });
+      items.push({ file: namedFile, relPath: finalName });
+    }
+    return items;
+  }
+
+  /**
+   * 剪贴板上传与站内粘贴协同处理器：
+   * 优先识别系统剪贴板中的外部文件/截图直接发起上传；若无外部文件，则回退执行站内文件复制/移动粘贴，互不冲突。
+   */
+  function onWindowPaste(e: ClipboardEvent) {
+    if (
+      appStore.activeTab !== 'files' ||
+      appStore.activeImage ||
+      appStore.welcomeNoticeOpen ||
+      uploadStore.conflictJob ||
+      playingPath ||
+      archivePath ||
+      inlineRename
+    ) {
+      return;
+    }
+    const hasOverlay = Boolean(inputModal || deleteModal || shareModal || propsModal || compressModal || conflictModal);
+    if (hasOverlay) return;
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+
+    const cd = e.clipboardData;
+    const pastedFiles: File[] = [];
+    if (cd?.files && cd.files.length > 0) {
+      for (const f of Array.from(cd.files)) pastedFiles.push(f);
+    } else if (cd?.items && cd.items.length > 0) {
+      for (const item of Array.from(cd.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+    }
+
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      if (isReadonly) {
+        showNotice(appStore.t('fs.clipboardReadonly'), 'err');
+        return;
+      }
+      const items = buildClipboardUploadItems(pastedFiles);
+      if (items.length === 0) return;
+      showNotice(appStore.t('fs.clipboardUploadStart', { n: items.length }));
+      void uploadStore.enqueue(appStore.currentMount, appStore.currentPath, items);
+      return;
+    }
+
+    if (!isReadonly && clipboard) {
+      e.preventDefault();
+      pasteHere();
+    }
   }
 
   async function onUpload(e: Event) {
@@ -1578,16 +1873,19 @@
     if (internalDragging || isReadonly || !e.dataTransfer?.types?.includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
+    dndScroller.updatePointer(e.clientX, e.clientY);
   }
 
   function onDragLeave(e: DragEvent) {
     if (internalDragging || isReadonly) return;
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dndScroller.stop();
   }
 
   async function onDropFiles(e: DragEvent) {
     dragDepth = 0;
+    dndScroller.stop();
     if (internalDragging || isReadonly || !e.dataTransfer) return;
     e.preventDefault();
     const mount = appStore.currentMount;
@@ -1641,6 +1939,7 @@
   let unsubTaskComplete: (() => void) | null = null;
 
   const fileBackHandler = () => {
+    if (inlineRename && !inlineRename.busy) { cancelInlineRename(); return true; }
     if (ctxMenu || appStore.activePopover !== 'none') { closePopovers(); return true; }
     if (playingPath) { playingPath = null; return true; }
     if (archivePath) { archivePath = null; return true; }
@@ -1837,6 +2136,7 @@
     appStore.mediaPlaying = false;
     appStore.bottomBarActive = false;
     if (appStore.backHandler === fileBackHandler) appStore.backHandler = null;
+    dndScroller.stop();
     clearTimeout(noticeTimer);
     clearTimeout(searchTimer);
     clearTimeout(longPressTimer);
@@ -1856,13 +2156,16 @@
   onpointerup={onWindowPointerUp}
   onpointercancel={onWindowPointerUp}
   onblur={onWindowPointerUp}
+  ondragover={onWindowDragOver}
+  ondragend={onEntryDragEnd}
+  onpaste={onWindowPaste}
   onkeydown={(e) => {
     if (appStore.activeTab !== 'files' || appStore.activeImage || appStore.welcomeNoticeOpen || uploadStore.conflictJob || playingPath || archivePath) return;
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const typing = isEditableTarget(e.target);
     const hasOverlay = Boolean(inputModal || deleteModal || shareModal || propsModal || compressModal || conflictModal);
     if (e.key === 'Escape') {
-      if (conflictModal && !conflictModal.busy) conflictModal = null;
+      if (inlineRename && !inlineRename.busy) cancelInlineRename();
+      else if (conflictModal && !conflictModal.busy) conflictModal = null;
       else if (inputModal && !inputModal.busy) inputModal = null;
       else if (deleteModal && !deleteModal.busy) deleteModal = null;
       else if (shareModal) shareModal = null;
@@ -1873,37 +2176,86 @@
       else if (selectMode) exitSelectMode();
       return;
     }
-    if (typing || hasOverlay) return;
+    if (typing || hasOverlay || inlineRename) return;
+
+    const mod = hasPrimaryMod(e);
+    const keyLow = e.key.toLowerCase();
+
     if (e.key === 'F5') {
       e.preventDefault();
       refreshCurrent();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && sortedEntries.length > 0) {
+    } else if (mod && !e.shiftKey && keyLow === 'a' && sortedEntries.length > 0) {
       e.preventDefault();
       selectMode = true;
       selected = new Set(sortedEntries.map((it) => it.path));
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    } else if ((mod && keyLow === 'k') || (mod && e.shiftKey && keyLow === 'f')) {
       e.preventDefault();
       desktopSearchInput?.focus();
       desktopSearchInput?.select();
     } else if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       desktopSearchInput?.focus();
-    } else if (!isReadonly && e.key === 'Delete' && visibleSelectedPaths.length > 0) {
+    } else if (!isReadonly && mod && e.shiftKey && keyLow === 'n') {
+      e.preventDefault();
+      createFolder();
+    } else if (canAccessHidden && mod && e.shiftKey && (e.key === '.' || e.code === 'Period')) {
+      e.preventDefault();
+      void toggleShowHidden();
+    } else if (mod && !e.shiftKey && keyLow === 'i' && visibleSelectedPaths.length > 0) {
+      e.preventDefault();
+      void openProperties([...visibleSelectedPaths]);
+    } else if (
+      !isReadonly &&
+      visibleSelectedPaths.length > 0 &&
+      (e.key === 'Delete' || (isMac && e.metaKey && e.key === 'Backspace'))
+    ) {
       e.preventDefault();
       askDelete([...visibleSelectedPaths]);
-    } else if (!isReadonly && e.key === 'F2' && visibleSelectedPaths.length === 1) {
+    } else if (
+      !isReadonly &&
+      visibleSelectedPaths.length === 1 &&
+      (e.key === 'F2' || (isMac && e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey))
+    ) {
       e.preventDefault();
       renamePath(visibleSelectedPaths[0]);
-    } else if (!isReadonly && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && visibleSelectedPaths.length > 0) {
+    } else if (
+      visibleSelectedPaths.length === 1 &&
+      ((mod && !e.shiftKey && keyLow === 'o') ||
+        (isMac && e.metaKey && e.key === 'ArrowDown') ||
+        (!isMac && e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey))
+    ) {
+      const targetEntry = sortedEntries.find((it) => it.path === visibleSelectedPaths[0]);
+      if (targetEntry) {
+        e.preventDefault();
+        executeOpenEntry(targetEntry);
+      }
+    } else if (
+      e.key === ' ' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      visibleSelectedPaths.length === 1 &&
+      !((e.target as HTMLElement | null)?.closest('button, a'))
+    ) {
+      const targetEntry = sortedEntries.find((it) => it.path === visibleSelectedPaths[0]);
+      if (targetEntry && !targetEntry.is_dir) {
+        e.preventDefault();
+        executeOpenEntry(targetEntry);
+      }
+    } else if (!isReadonly && mod && !e.shiftKey && keyLow === 'c' && visibleSelectedPaths.length > 0) {
       e.preventDefault();
       stageClipboard('copy', [...visibleSelectedPaths]);
-    } else if (!isReadonly && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x' && visibleSelectedPaths.length > 0) {
+    } else if (!isReadonly && mod && !e.shiftKey && keyLow === 'x' && visibleSelectedPaths.length > 0) {
       e.preventDefault();
       stageClipboard('move', [...visibleSelectedPaths]);
-    } else if (!isReadonly && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard) {
-      e.preventDefault();
-      pasteHere();
-    } else if (e.key === 'Backspace' && appStore.currentPath) {
+    } else if (
+      appStore.currentPath &&
+      ((e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey) ||
+        (isMac && e.metaKey && e.key === 'ArrowUp') ||
+        (isMac && e.metaKey && e.key === '[') ||
+        (e.altKey && e.key === 'ArrowLeft'))
+    ) {
       e.preventDefault();
       goUp();
     }
@@ -2244,7 +2596,7 @@
     <button
       data-drop-dir=""
       onclick={() => { closeSearch(); loadDir(''); }}
-      ondragover={(e) => onDirDragOver(e, '', '__ROOT__')}
+      ondragover={(e) => onDirDragOver(e, '', '__ROOT__', appStore.t('fs.allFiles'))}
       ondragleave={(e) => onDirDragLeave(e, '__ROOT__')}
       ondrop={(e) => onDirDrop(e, '')}
       class="k-tap -ml-1.5 inline-flex h-6 shrink-0 items-center rounded-md px-1.5 leading-none transition {dropHoverTarget === '__ROOT__' ? 'bg-[var(--accent-15)] text-[var(--accent)] ring-1.5 ring-[var(--accent)] opacity-100' : 'opacity-55 hover:bg-black/[0.05] hover:opacity-95 dark:hover:bg-white/[0.07]'}"
@@ -2255,7 +2607,7 @@
       <button
         data-drop-dir={segDir}
         onclick={() => { closeSearch(); loadDir(segDir); }}
-        ondragover={(e) => onDirDragOver(e, segDir, segDir)}
+        ondragover={(e) => onDirDragOver(e, segDir, segDir, seg)}
         ondragleave={(e) => onDirDragLeave(e, segDir)}
         ondrop={(e) => onDirDrop(e, segDir)}
         class="k-tap inline-flex h-6 shrink-0 items-center rounded-md px-1.5 leading-none transition {dropHoverTarget === segDir ? 'bg-[var(--accent-15)] text-[var(--accent)] ring-1.5 ring-[var(--accent)] opacity-100' : i === breadcrumbs.length - 1 ? 'font-medium opacity-95' : 'opacity-55 hover:bg-black/[0.05] hover:opacity-95 dark:hover:bg-white/[0.07]'}"
@@ -2309,15 +2661,27 @@
           role="button"
           tabindex="0"
           data-entry-path={entry.path}
-          draggable={true}
+          draggable={inlineRename?.path !== entry.path}
           ondragstart={(e) => onEntryDragStart(e, entry)}
           ondragend={onEntryDragEnd}
-          ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path); }}
+          ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path, entry.name); }}
           ondragleave={(e) => { if (entry.is_dir) onDirDragLeave(e, entry.path); }}
           ondrop={(e) => { if (entry.is_dir) onDirDrop(e, entry.path); }}
           class="k-cv-card k-tap group relative flex min-w-0 cursor-pointer flex-col items-center overflow-hidden rounded-xl p-2 text-center transition-colors {isEntryHidden(entry) ? 'opacity-65' : ''} {dropHoverTarget === entry.path ? 'bg-[var(--accent-15)] ring-2 ring-[var(--accent)]' : selected.has(entry.path) ? 'bg-[var(--accent-14)] ring-1.5 ring-[var(--accent)]' : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'}"
-          onclick={(e) => openEntry(entry, e)}
-          onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openEntry(entry, e as unknown as MouseEvent); } }}
+          onclick={(e) => { if (inlineRename?.path === entry.path) return; openEntry(entry, e); }}
+          onkeydown={(e) => {
+            if (inlineRename?.path === entry.path) return;
+            if (e.key === 'Enter' && isMac && !isReadonly && selected.has(entry.path) && visibleSelectedPaths.length === 1) {
+              e.preventDefault();
+              e.stopPropagation();
+              renamePath(entry.path);
+              return;
+            }
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openEntry(entry, e as unknown as MouseEvent);
+            }
+          }}
           onpointerdown={(e) => startLongPress(entry, e)}
           onpointermove={moveLongPress}
           onpointerup={cancelLongPress}
@@ -2369,7 +2733,39 @@
             </div>
           {/if}
 
-          <div class="mt-1.5 line-clamp-2 w-full text-[12.5px] font-medium leading-snug [overflow-wrap:anywhere]">{entry.name}</div>
+          {#if inlineRename && inlineRename.path === entry.path}
+            <input
+              type="text"
+              bind:this={inlineRenameInputEl}
+              bind:value={inlineRename.value}
+              use:focusRenameInput={entry.is_dir}
+              disabled={inlineRename.busy}
+              aria-label={appStore.t('common.rename')}
+              onclick={(e) => e.stopPropagation()}
+              ondblclick={(e) => e.stopPropagation()}
+              onpointerdown={(e) => e.stopPropagation()}
+              onmousedown={(e) => e.stopPropagation()}
+              oncontextmenu={(e) => e.stopPropagation()}
+              oncompositionstart={() => { inlineRenameComposing = true; }}
+              oncompositionend={() => { inlineRenameComposing = false; }}
+              onkeydown={(e) => {
+                e.stopPropagation();
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelInlineRename();
+                } else if (e.key === 'Enter' && !e.isComposing && !inlineRenameComposing) {
+                  e.preventDefault();
+                  void commitInlineRename();
+                }
+              }}
+              onblur={() => {
+                if (!inlineRenameComposing) void commitInlineRename();
+              }}
+              class="mt-1.5 w-full rounded-lg border border-[var(--accent)] bg-[var(--surface-card)] px-1.5 py-0.5 text-center text-[12px] font-medium leading-snug shadow-sm outline-none ring-2 ring-[var(--accent-20)] select-text disabled:opacity-60"
+            />
+          {:else}
+            <div class="mt-1.5 line-clamp-2 w-full text-[12.5px] font-medium leading-snug [overflow-wrap:anywhere]">{entry.name}</div>
+          {/if}
           <div class="mt-0.5 text-[11px] opacity-45 tabular-nums">
             {#if entry.is_dir}
               {fmtDirMeta(entry)}
@@ -2403,15 +2799,27 @@
           role="button"
           tabindex="0"
           data-entry-path={entry.path}
-          draggable={true}
+          draggable={inlineRename?.path !== entry.path}
           ondragstart={(e) => onEntryDragStart(e, entry)}
           ondragend={onEntryDragEnd}
-          ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path); }}
+          ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path, entry.name); }}
           ondragleave={(e) => { if (entry.is_dir) onDirDragLeave(e, entry.path); }}
           ondrop={(e) => { if (entry.is_dir) onDirDrop(e, entry.path); }}
           class="k-cv-row k-tap group flex cursor-pointer items-center gap-3 px-3.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_150px_160px_96px] {isEntryHidden(entry) ? 'opacity-65' : ''} {dropHoverTarget === entry.path ? 'bg-[var(--accent-15)] ring-2 ring-inset ring-[var(--accent)]' : selected.has(entry.path) ? 'bg-[var(--accent-12)]' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}"
-          onclick={(e) => openEntry(entry, e)}
-          onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openEntry(entry, e as unknown as MouseEvent); } }}
+          onclick={(e) => { if (inlineRename?.path === entry.path) return; openEntry(entry, e); }}
+          onkeydown={(e) => {
+            if (inlineRename?.path === entry.path) return;
+            if (e.key === 'Enter' && isMac && !isReadonly && selected.has(entry.path) && visibleSelectedPaths.length === 1) {
+              e.preventDefault();
+              e.stopPropagation();
+              renamePath(entry.path);
+              return;
+            }
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openEntry(entry, e as unknown as MouseEvent);
+            }
+          }}
           onpointerdown={(e) => startLongPress(entry, e)}
           onpointermove={moveLongPress}
           onpointerup={cancelLongPress}
@@ -2442,7 +2850,39 @@
               </div>
             {/if}
             <div class="min-w-0 flex-1">
-              <div class="truncate text-[13.5px] font-medium">{entry.name}</div>
+              {#if inlineRename && inlineRename.path === entry.path}
+                <input
+                  type="text"
+                  bind:this={inlineRenameInputEl}
+                  bind:value={inlineRename.value}
+                  use:focusRenameInput={entry.is_dir}
+                  disabled={inlineRename.busy}
+                  aria-label={appStore.t('common.rename')}
+                  onclick={(e) => e.stopPropagation()}
+                  ondblclick={(e) => e.stopPropagation()}
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onmousedown={(e) => e.stopPropagation()}
+                  oncontextmenu={(e) => e.stopPropagation()}
+                  oncompositionstart={() => { inlineRenameComposing = true; }}
+                  oncompositionend={() => { inlineRenameComposing = false; }}
+                  onkeydown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelInlineRename();
+                    } else if (e.key === 'Enter' && !e.isComposing && !inlineRenameComposing) {
+                      e.preventDefault();
+                      void commitInlineRename();
+                    }
+                  }}
+                  onblur={() => {
+                    if (!inlineRenameComposing) void commitInlineRename();
+                  }}
+                  class="w-full max-w-md rounded-lg border border-[var(--accent)] bg-[var(--surface-card)] px-2 py-0.5 text-[13px] font-medium shadow-sm outline-none ring-2 ring-[var(--accent-20)] select-text disabled:opacity-60"
+                />
+              {:else}
+                <div class="truncate text-[13.5px] font-medium">{entry.name}</div>
+              {/if}
               <div class="truncate text-[11px] opacity-50 tabular-nums md:hidden">
                 {entry.is_dir ? fmtDirMeta(entry) : fmtSize(entry.size)}
                 {#if entry.mtime}
@@ -2663,26 +3103,35 @@
       <div class="py-0.5">
         {#if ctxTargets.length === 1}
           <button
-            class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
+            class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
             onclick={() => renamePath(ctxMenu!.entry.path, ctxMenu!.entry.mount)}
           >
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
-            <span>{appStore.t('common.rename')}</span>
+            <span class="flex items-center gap-2.5">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span>{appStore.t('common.rename')}</span>
+            </span>
+            <span class="hidden font-mono text-[10.5px] opacity-40 sm:inline">{formatShortcut('rename', isMac)}</span>
           </button>
         {/if}
         <button
-          class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
+          class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
           onclick={() => stageClipboard('copy', ctxTargets, ctxMenu?.entry.mount)}
         >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          <span>{appStore.t('common.copy')}</span>
+          <span class="flex items-center gap-2.5">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>{appStore.t('common.copy')}</span>
+          </span>
+          <span class="hidden font-mono text-[10.5px] opacity-40 sm:inline">{formatShortcut('copy', isMac)}</span>
         </button>
         <button
-          class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
+          class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
           onclick={() => stageClipboard('move', ctxTargets, ctxMenu?.entry.mount)}
         >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
-          <span>{appStore.t('common.move')}</span>
+          <span class="flex items-center gap-2.5">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+            <span>{appStore.t('common.move')}</span>
+          </span>
+          <span class="hidden font-mono text-[10.5px] opacity-40 sm:inline">{formatShortcut('cut', isMac)}</span>
         </button>
         <button
           class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
@@ -2694,22 +3143,28 @@
       </div>
       <div class="py-0.5">
         <button
-          class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-red-500 transition hover:bg-red-500/10 sm:py-2"
+          class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-red-500 transition hover:bg-red-500/10 sm:py-2"
           onclick={() => askDelete(ctxTargets, ctxMenu?.entry.mount)}
         >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
-          <span>{appStore.t('common.delete')}</span>
+          <span class="flex items-center gap-2.5">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            <span>{appStore.t('common.delete')}</span>
+          </span>
+          <span class="hidden font-mono text-[10.5px] opacity-60 sm:inline">{formatShortcut('delete', isMac)}</span>
         </button>
       </div>
     {/if}
     <div class="py-0.5">
       <button
         data-ctx-action="properties"
-        class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
+        class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
         onclick={() => openProperties(ctxTargets, ctxMenu?.entry.mount)}
       >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
-        <span>{appStore.t('fs.properties')}</span>
+        <span class="flex items-center gap-2.5">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+          <span>{appStore.t('fs.properties')}</span>
+        </span>
+        <span class="hidden font-mono text-[10.5px] opacity-40 sm:inline">{formatShortcut('properties', isMac)}</span>
       </button>
     </div>
   </div>
@@ -2747,7 +3202,7 @@
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
             <span>{appStore.t('fs.parentDir')}</span>
           </span>
-          <span class="text-[11px] opacity-40">⌫</span>
+          <span class="font-mono text-[10.5px] opacity-40">{formatShortcut('parent', isMac)}</span>
         </button>
       {/if}
     </div>
@@ -2756,11 +3211,14 @@
       <div class="py-0.5">
         {#if clipboard}
           <button
-            class="flex w-full items-center gap-2 px-3.5 py-2 text-left font-medium text-[var(--accent)] transition hover:bg-black/5 dark:hover:bg-white/8"
+            class="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left font-medium text-[var(--accent)] transition hover:bg-black/5 dark:hover:bg-white/8"
             onclick={() => { closePopovers(); pasteHere(); }}
           >
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
-            <span>{appStore.t('fs.pasteCount', { n: clipboard.paths.length })}</span>
+            <span class="flex items-center gap-2">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+              <span>{appStore.t('fs.pasteCount', { n: clipboard.paths.length })}</span>
+            </span>
+            <span class="font-mono text-[10.5px] opacity-60">{formatShortcut('paste', isMac)}</span>
           </button>
         {/if}
         <button class="flex w-full items-center gap-2 px-3.5 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/8" onclick={() => { closePopovers(); uploadInput?.click(); }}>
@@ -2775,9 +3233,12 @@
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 12v6M9 15h6"/></svg>
           <span>{appStore.t('fs.newFile')}</span>
         </button>
-        <button class="flex w-full items-center gap-2 px-3.5 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/8" onclick={createFolder}>
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M12 11v6M9 14h6"/></svg>
-          <span>{appStore.t('fs.newFolder')}</span>
+        <button class="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/8" onclick={createFolder}>
+          <span class="flex items-center gap-2">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M12 11v6M9 14h6"/></svg>
+            <span>{appStore.t('fs.newFolder')}</span>
+          </span>
+          <span class="font-mono text-[10.5px] opacity-40">{formatShortcut('newFolder', isMac)}</span>
         </button>
       </div>
     {/if}
@@ -3262,7 +3723,18 @@
   </div>
 {/if}
 
-{#if playingPath}<MediaPlayer mount={appStore.currentMount} path={playingPath} onClose={() => { playingPath = null; requestAnimationFrame(() => resumePendingThumbs()); }} />{/if}
+{#if playingPath}
+  {@const mediaPlaylist = sortedEntries
+    .filter((it) => !it.is_dir && (isVideo(it) || isAudio(it)))
+    .map((it) => ({ mount: (it as any).mount || appStore.currentMount, path: it.path, name: it.name }))}
+  <MediaPlayer
+    mount={appStore.currentMount}
+    path={playingPath}
+    playlist={mediaPlaylist}
+    onSelectMedia={(_m, p) => { playingPath = p; }}
+    onClose={() => { playingPath = null; requestAnimationFrame(() => resumePendingThumbs()); }}
+  />
+{/if}
 {#if archivePath}<ArchiveModal mount={appStore.currentMount} path={archivePath} onClose={() => (archivePath = null)} onExtracted={(tid) => { if (tid) taskStore.trackSessionTask(tid); refreshCurrent(); refreshDiskUsage(); taskStore.sync(); }} />{/if}
 
 <!-- 分享弹窗 -->
@@ -3651,3 +4123,15 @@
     </div>
   </div>
 {/if}
+
+<DragLayer
+  active={dragVisual.active}
+  x={dragVisual.x}
+  y={dragVisual.y}
+  primaryName={dragVisual.primaryName}
+  primaryIsDir={dragVisual.primaryIsDir}
+  primaryMime={dragVisual.primaryMime}
+  count={dragVisual.count}
+  dropTargetName={dropHoverLabel}
+  iconPack={appStore.ui.icon_pack}
+/>

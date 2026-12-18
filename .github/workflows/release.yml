@@ -16,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-tags: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -65,11 +67,23 @@ jobs:
             dist-out/korafs-linux-amd64.sha256
             dist-out/SHA256SUMS.txt
 
+      - name: Extract release notes from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="$(git tag -l --format='%(contents)' "$TAG" | sed -e 's/[[:space:]]*$//')"
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > release_notes.md
+          else
+            printf '修复了一些已知问题\n' > release_notes.md
+          fi
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: true
+          body_path: release_notes.md
+          generate_release_notes: false
           files: |
             dist-out/korafs-linux-amd64.tar.gz
             dist-out/korafs-linux-amd64

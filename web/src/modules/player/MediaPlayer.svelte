@@ -27,20 +27,37 @@
     download_url: string;
   }
 
+  interface PlaylistItem {
+    mount: string;
+    path: string;
+    name: string;
+  }
+
   let {
     mount = '',
     path = '',
     title = '',
+    playlist = [],
+    onSelectMedia,
     onClose,
   }: {
     mount?: string;
     path?: string;
     title?: string;
+    playlist?: PlaylistItem[];
+    onSelectMedia?: (mount: string, path: string) => void;
     onClose: () => void;
   } = $props();
 
   const isReadonly = $derived(Boolean(appStore.user?.readonly) && appStore.user?.role !== 'admin');
   let activeMediaKey = '';
+
+  const RESUME_STORAGE_KEY = 'korafs_media_resume_v1';
+  const PREFS_STORAGE_KEY = 'korafs_media_prefs_v1';
+
+  const playlistIndex = $derived(playlist.findIndex((it) => it.path === path && (!it.mount || it.mount === mount)));
+  const prevMediaItem = $derived(playlistIndex > 0 ? playlist[playlistIndex - 1] : null);
+  const nextMediaItem = $derived(playlistIndex >= 0 && playlistIndex < playlist.length - 1 ? playlist[playlistIndex + 1] : null);
 
   let playerRoot: HTMLDivElement;
   let videoEl = $state<HTMLVideoElement | undefined>(undefined);
@@ -106,9 +123,17 @@
   let playbackRate = $state(1);
   let skipIntervalSec = $state(10);
   let videoFit = $state<'contain' | 'cover'>('contain');
+  let stageBrightness = $state(1);
   let controlsVisible = $state(true);
   let toastNotice = $state('');
   let seekFeedback = $state<{ side: 'left' | 'right' | 'center'; text: string } | null>(null);
+  let showShortcuts = $state(false);
+  let resumeBanner = $state<{ sec: number } | null>(null);
+  let resumeBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastResumeSaveTs = 0;
+  let autoNextCountdown = $state<number | null>(null);
+  let autoNextTimer: ReturnType<typeof setInterval> | null = null;
+  let pendingDirectSeekSec = 0;
 
   // 进度条悬停、拖拽与缩略图预览（支持鼠标悬停、拖拽及 PC 键盘左右键快进预览）
   let isHoveringBar = $state(false);
@@ -181,13 +206,17 @@
   let matchedMeta = $state<{ imdbId?: string | null; englishTitle?: string | null } | null>(null);
   let saveBesideVideo = $state(false);
 
-  // 移动端纯触屏长按倍速（支持按住左右滑动调速）+ 横向滑动 Seek + 双击状态机
+  // 移动端纯触屏长按倍速（支持按住左右滑动调速）+ 桌面左键长按 2× + 横向 Seek + 纵向亮度/音量调节
   const TOUCH_BOOST_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4];
   let touchBoostActive = $state(false);
+  let touchBoostIsMouse = $state(false);
   let touchBoostRate = $state(2);
   let touchBoostTimer: ReturnType<typeof setTimeout> | null = null;
   let touchBoostPointerId: number | null = null;
   let stageTouchStarted = false;
+  let mouseBoostPending = false;
+  let mouseStartX = 0;
+  let mouseStartY = 0;
   let touchStartX = 0;
   let touchStartY = 0;
   let touchCurrentX = 0;
@@ -195,6 +224,8 @@
   let touchBoostBaseRate = 2;
   let touchBoostPreRate = 1;
   let touchSwipeScrubbing = false;
+  let touchSwipeMode: 'none' | 'seek' | 'volume' | 'brightness' = 'none';
+  let touchSwipeStartVal = 1;
   let touchSwipeStartSec = 0;
   let touchSwipeTargetSec = 0;
   let touchSwipePreviewSec = $state<number | null>(null);
@@ -379,8 +410,193 @@
     { value: 'all', label: appStore.t('player.allLangs') },
   ];
 
-  const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+  const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
   const SKIP_OPTIONS = [5, 10, 15, 30];
+
+  function loadPlayerPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw) as Partial<{
+        volume: number;
+        muted: boolean;
+        skipIntervalSec: number;
+        subScale: number;
+        videoFit: 'contain' | 'cover';
+      }>;
+      if (typeof p.volume === 'number' && Number.isFinite(p.volume)) {
+        volume = Math.max(0, Math.min(1, p.volume));
+      }
+      if (typeof p.muted === 'boolean') muted = p.muted;
+      if (typeof p.skipIntervalSec === 'number' && SKIP_OPTIONS.includes(p.skipIntervalSec)) {
+        skipIntervalSec = p.skipIntervalSec;
+      }
+      if (typeof p.subScale === 'number' && p.subScale >= 0.6 && p.subScale <= 2.0) {
+        subScale = p.subScale;
+      }
+      if (p.videoFit === 'contain' || p.videoFit === 'cover') {
+        videoFit = p.videoFit;
+      }
+    } catch {}
+  }
+
+  function savePlayerPrefs() {
+    try {
+      localStorage.setItem(
+        PREFS_STORAGE_KEY,
+        JSON.stringify({ volume, muted, skipIntervalSec, subScale, videoFit }),
+      );
+    } catch {}
+  }
+
+  function readResumeSec(mediaKey: string): number {
+    try {
+      const raw = localStorage.getItem(RESUME_STORAGE_KEY);
+      if (!raw) return 0;
+      const map = JSON.parse(raw) as Record<string, { sec: number; dur: number; at: number }>;
+      const rec = map[mediaKey];
+      if (!rec || typeof rec.sec !== 'number' || rec.sec < 5) return 0;
+      if (rec.dur > 30 && rec.sec >= rec.dur * 0.95) return 0;
+      return Math.floor(rec.sec);
+    } catch {
+      return 0;
+    }
+  }
+
+  function persistResumeProgress(forceClear = false) {
+    const key = activeMediaKey || `${mount}\0${path}`;
+    if (!key) return;
+    try {
+      const raw = localStorage.getItem(RESUME_STORAGE_KEY);
+      const map: Record<string, { sec: number; dur: number; at: number }> = raw ? JSON.parse(raw) : {};
+      const cur = getCurrentAbsSec();
+      const dur = totalDuration;
+      if (forceClear || (dur > 30 && cur >= dur * 0.95)) {
+        if (key in map) {
+          delete map[key];
+          localStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(map));
+        }
+        return;
+      }
+      if (dur <= 30 || cur < 5) return;
+      map[key] = { sec: Math.floor(cur), dur: Math.floor(dur), at: Date.now() };
+      const entries = Object.entries(map);
+      if (entries.length > 120) {
+        entries.sort((a, b) => (b[1]?.at || 0) - (a[1]?.at || 0));
+        localStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries.slice(0, 120))));
+      } else {
+        localStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(map));
+      }
+    } catch {}
+  }
+
+  function clearAutoNext() {
+    if (autoNextTimer) {
+      clearInterval(autoNextTimer);
+      autoNextTimer = null;
+    }
+    autoNextCountdown = null;
+  }
+
+  function switchEpisode(item: PlaylistItem | null) {
+    if (!item || !onSelectMedia) return;
+    clearAutoNext();
+    persistResumeProgress(false);
+    onSelectMedia(item.mount || mount, item.path);
+  }
+
+  function startAutoNextCountdown() {
+    clearAutoNext();
+    if (!nextMediaItem || !onSelectMedia) return;
+    autoNextCountdown = 5;
+    autoNextTimer = setInterval(() => {
+      if (autoNextCountdown === null) {
+        clearAutoNext();
+        return;
+      }
+      if (autoNextCountdown <= 1) {
+        const nextItem = nextMediaItem;
+        clearAutoNext();
+        switchEpisode(nextItem);
+        return;
+      }
+      autoNextCountdown -= 1;
+    }, 1000);
+  }
+
+  function captureScreenshot() {
+    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) {
+      showToast(appStore.t('player.screenshotFailed'));
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = videoEl.videoWidth;
+      canvas.height = videoEl.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('no-ctx');
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      const baseStem = displayName.replace(/\.[^.]+$/, '') || 'frame';
+      const sec = Math.max(0, Math.floor(getCurrentAbsSec()));
+      const stamp = `${String(Math.floor(sec / 60)).padStart(2, '0')}m${String(sec % 60).padStart(2, '0')}s`;
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          showToast(appStore.t('player.screenshotFailed'));
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${baseStem}_${stamp}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast(appStore.t('player.screenshotSaved'));
+      }, 'image/png');
+    } catch {
+      showToast(appStore.t('player.screenshotFailed'));
+    }
+  }
+
+  function stepFrame(dir: -1 | 1) {
+    if (!videoEl || !videoEl.paused || videoEl.readyState < 2) return;
+    const fps = liveFps > 5 ? liveFps : probedFps > 5 ? probedFps : 30;
+    const frameSec = 1 / fps;
+    const next = clampAbsSec(getCurrentAbsSec() + dir * frameSec);
+    if (usingHls) {
+      const local = next - hlsBaseSec;
+      if (local >= 0) videoEl.currentTime = local;
+    } else {
+      videoEl.currentTime = next;
+    }
+    currentSec = next;
+    const ms = Math.floor((next % 1) * 1000);
+    const label = `${fmtClock(next)}.${String(ms).padStart(3, '0')}`;
+    showSeekHud('center', appStore.t(dir < 0 ? 'player.framePrev' : 'player.frameNext', { time: label }), 700);
+  }
+
+  function syncMediaSession() {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      const ms = navigator.mediaSession;
+      if (typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: displayName,
+          artist: appStore.ui.site_title || 'KoraFS',
+        });
+      }
+      ms.setActionHandler('play', () => togglePlay());
+      ms.setActionHandler('pause', () => togglePlay());
+      ms.setActionHandler('seekbackward', () => stepSeek(-skipIntervalSec, 'left'));
+      ms.setActionHandler('seekforward', () => stepSeek(skipIntervalSec, 'right'));
+      ms.setActionHandler('previoustrack', prevMediaItem ? () => switchEpisode(prevMediaItem) : null);
+      ms.setActionHandler('nexttrack', nextMediaItem ? () => switchEpisode(nextMediaItem) : null);
+      ms.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number') seekAbsoluteSec(details.seekTime);
+      });
+    } catch {}
+  }
 
   function fmtClock(sec: number): string {
     const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
@@ -687,6 +903,7 @@
       videoEl.volume = clamped;
       videoEl.muted = muted;
     }
+    savePlayerPrefs();
   }
 
   function toggleMute() {
@@ -700,6 +917,7 @@
       muted = true;
       videoEl.muted = true;
     }
+    savePlayerPrefs();
   }
 
   async function togglePip() {
@@ -1085,16 +1303,26 @@
       void toggleFullscreen();
       return;
     }
+    clearAutoNext();
+    persistResumeProgress(false);
     forceStopAllMedia();
     onClose();
   }
 
-  // 主播放初始化流程（保留 Fast DirectPlay + 自动探测降级 + HLS 完整能力）
-  async function initPlayback(startSec = 0) {
+  // 主播放初始化流程（保留 Fast DirectPlay + 自动探测降级 + HLS 完整能力 + 断点续播记忆）
+  async function initPlayback(startSec = 0, opts?: { skipResume?: boolean }) {
     if (isDestroyed) return;
+    clearAutoNext();
     const nextMediaKey = `${mount}\0${path}`;
+    let effectiveStartSec = startSec;
     if (nextMediaKey !== activeMediaKey) {
+      if (activeMediaKey) persistResumeProgress(false);
       activeMediaKey = nextMediaKey;
+      resumeBanner = null;
+      if (resumeBannerTimer) {
+        clearTimeout(resumeBannerTimer);
+        resumeBannerTimer = null;
+      }
       for (const u of previewThumbCache.values()) {
         try { URL.revokeObjectURL(u); } catch {}
       }
@@ -1122,7 +1350,20 @@
       onlineError = '';
       matchedMeta = null;
       probedContainer = '';
+      if (effectiveStartSec === 0 && !opts?.skipResume) {
+        const saved = readResumeSec(nextMediaKey);
+        if (saved >= 5) {
+          effectiveStartSec = saved;
+          resumeBanner = { sec: saved };
+          resumeBannerTimer = setTimeout(() => {
+            resumeBanner = null;
+            resumeBannerTimer = null;
+          }, 6500);
+        }
+      }
+      syncMediaSession();
     }
+    startSec = effectiveStartSec;
     abortPendingThumbs();
     const myGen = ++playGeneration;
     loadError = '';
@@ -1394,9 +1635,11 @@
           videoEl.src = playUrl;
         }
       } else {
+        pendingDirectSeekSec = startSec > 0 ? startSec : 0;
         videoEl.src = playUrl;
-        if (startSec > 0) {
+        if (startSec > 0 && videoEl.readyState >= 1) {
           videoEl.currentTime = startSec;
+          pendingDirectSeekSec = 0;
         }
       }
 
@@ -1432,6 +1675,11 @@
       const end = videoEl.buffered.end(videoEl.buffered.length - 1);
       bufferedSec = (usingHls ? hlsBaseSec : 0) + end;
     }
+    const now = Date.now();
+    if (now - lastResumeSaveTs >= 4000) {
+      lastResumeSaveTs = now;
+      persistResumeProgress(false);
+    }
   }
 
   function syncVideoGeometry() {
@@ -1450,8 +1698,20 @@
 
   function onVideoLoadedMetadata() {
     if (!videoEl) return;
+    videoEl.volume = volume;
+    videoEl.muted = muted;
     if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
       durationSec = usingHls ? Math.max(knownDurationSec, hlsBaseSec + videoEl.duration) : videoEl.duration;
+    }
+    if (pendingDirectSeekSec > 0 && !usingHls) {
+      const target = clampAbsSec(pendingDirectSeekSec);
+      pendingDirectSeekSec = 0;
+      if (target > 0 && (durationSec <= 0 || target < durationSec - 1)) {
+        try {
+          videoEl.currentTime = target;
+          currentSec = target;
+        } catch {}
+      }
     }
     syncVideoGeometry();
     sampleLivePlaybackStats();
@@ -1475,6 +1735,7 @@
   }
 
   function onVideoPlaying() {
+    clearAutoNext();
     isPlaying = true;
     hasPlayedOnce = true;
     autoplayBlocked = false;
@@ -1487,6 +1748,7 @@
 
   function onVideoPause() {
     isPlaying = false;
+    persistResumeProgress(false);
     if (hasPlayedOnce) {
       controlsVisible = true;
       if (hideControlsTimer) clearTimeout(hideControlsTimer);
@@ -1630,15 +1892,37 @@
   function endTouchBoost(silent = false) {
     clearTouchBoostTimer();
     touchBoostPointerId = null;
+    mouseBoostPending = false;
     if (!touchBoostActive) return;
     touchBoostActive = false;
+    touchBoostIsMouse = false;
     if (videoEl) videoEl.playbackRate = touchBoostPreRate;
     if (!silent) {
       suppressNextTapUntil = Date.now() + 450;
     }
   }
 
+  function onStageWheel(e: WheelEvent) {
+    if (isLocked || openMenu !== 'none' || showStats || showShortcuts) return;
+    if (Math.abs(e.deltaY) < 4) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.05 : -0.05;
+    setVolumeVal((muted ? 0 : volume) + delta);
+    showSeekHud(
+      'center',
+      muted || volume === 0
+        ? appStore.t('player.mutedHud')
+        : appStore.t('player.volumeHud', { pct: Math.round(volume * 100) }),
+      750,
+    );
+  }
+
   function onStagePointerDown(e: PointerEvent) {
+    if (showShortcuts) {
+      showShortcuts = false;
+      suppressNextTapUntil = Date.now() + 300;
+      return;
+    }
     if (openMenu !== 'none') {
       closeMenus();
       suppressNextTapUntil = Date.now() + 300;
@@ -1648,10 +1932,34 @@
       revealControls(true);
       return;
     }
-    // 仅移动端触摸触发长按倍速（按住左右滑调速）与滑动快进（PC 鼠标不触发长按倍速）
+    if (loadError) return;
+
+    // 桌面鼠标左键长按（>=380ms）临时 2× 倍速，短按零延迟保持原单击暂停/双击全屏
+    if (e.pointerType === 'mouse') {
+      if (e.button !== 0 || !videoEl || videoEl.paused || isBufferingLoad) return;
+      clearTouchBoostTimer();
+      mouseBoostPending = true;
+      touchBoostPointerId = e.pointerId;
+      mouseStartX = e.clientX;
+      mouseStartY = e.clientY;
+      touchBoostTimer = setTimeout(() => {
+        touchBoostTimer = null;
+        if (isDestroyed || !mouseBoostPending || !videoEl || videoEl.paused || touchBoostPointerId !== e.pointerId) return;
+        touchBoostPreRate = videoEl.playbackRate || playbackRate || 1;
+        touchBoostBaseRate = touchBoostPreRate >= 2 ? 3 : 2;
+        touchBoostRate = touchBoostBaseRate;
+        const vAny = videoEl as any;
+        if ('preservesPitch' in vAny) vAny.preservesPitch = true;
+        else if ('webkitPreservesPitch' in vAny) vAny.webkitPreservesPitch = true;
+        touchBoostIsMouse = true;
+        touchBoostActive = true;
+        videoEl.playbackRate = touchBoostRate;
+      }, 380);
+      return;
+    }
+
     if (e.pointerType !== 'touch' || !e.isPrimary) return;
     lastTouchTs = Date.now();
-    if (loadError) return;
 
     clearTouchBoostTimer();
     stageTouchStarted = true;
@@ -1660,11 +1968,12 @@
     touchStartY = e.clientY;
     touchCurrentX = e.clientX;
     touchSwipeScrubbing = false;
+    touchSwipeMode = 'none';
 
     if (videoEl && !videoEl.paused && !isBufferingLoad) {
       touchBoostTimer = setTimeout(() => {
         touchBoostTimer = null;
-        if (isDestroyed || !videoEl || videoEl.paused || touchSwipeScrubbing || touchBoostPointerId !== e.pointerId) return;
+        if (isDestroyed || !videoEl || videoEl.paused || touchSwipeScrubbing || touchSwipeMode !== 'none' || touchBoostPointerId !== e.pointerId) return;
         touchBoostPreRate = videoEl.playbackRate || playbackRate || 1;
         touchBoostBaseRate = touchBoostPreRate >= 2 ? 3 : 2;
         touchBoostRate = touchBoostBaseRate;
@@ -1672,6 +1981,7 @@
         const vAny = videoEl as any;
         if ('preservesPitch' in vAny) vAny.preservesPitch = true;
         else if ('webkitPreservesPitch' in vAny) vAny.webkitPreservesPitch = true;
+        touchBoostIsMouse = false;
         touchBoostActive = true;
         videoEl.playbackRate = touchBoostRate;
         try { navigator.vibrate?.(10); } catch {}
@@ -1680,6 +1990,14 @@
   }
 
   function onStagePointerMove(e: PointerEvent) {
+    if (e.pointerType === 'mouse') {
+      if (mouseBoostPending && !touchBoostActive && Math.hypot(e.clientX - mouseStartX, e.clientY - mouseStartY) > 12) {
+        clearTouchBoostTimer();
+        mouseBoostPending = false;
+        touchBoostPointerId = null;
+      }
+      return;
+    }
     if (e.pointerType !== 'touch' || touchBoostPointerId !== e.pointerId) return;
     touchCurrentX = e.clientX;
     if (touchBoostActive) {
@@ -1699,19 +2017,29 @@
     const dx = e.clientX - touchStartX;
     const dy = e.clientY - touchStartY;
     const dist = Math.hypot(dx, dy);
-    if (!touchSwipeScrubbing && dist > 12) {
+    if (touchSwipeMode === 'none' && dist > 12) {
       clearTouchBoostTimer();
-      // 横向主导滑动进入进度拖动
+      // 横向主导滑动进入进度拖动；纵向主导滑动左半屏调亮度、右半屏调音量
       if (Math.abs(dx) > Math.abs(dy) * 1.3 && totalDuration > 0) {
+        touchSwipeMode = 'seek';
         touchSwipeScrubbing = true;
         touchSwipeStartSec = getCurrentAbsSec();
         touchSwipeTargetSec = touchSwipeStartSec;
         touchSwipePreviewSec = touchSwipeStartSec;
+      } else if (Math.abs(dy) > Math.abs(dx) * 1.3) {
+        const w = playerRoot?.clientWidth || window.innerWidth;
+        if (touchStartX < w * 0.5) {
+          touchSwipeMode = 'brightness';
+          touchSwipeStartVal = stageBrightness;
+        } else {
+          touchSwipeMode = 'volume';
+          touchSwipeStartVal = muted ? 0 : volume;
+        }
       } else {
         touchBoostPointerId = null;
       }
     }
-    if (touchSwipeScrubbing) {
+    if (touchSwipeMode === 'seek') {
       const width = Math.max(300, playerRoot?.clientWidth || window.innerWidth);
       const deltaSec = Math.round((dx / width) * Math.min(180, Math.max(60, totalDuration * 0.25)));
       touchSwipeTargetSec = clampAbsSec(touchSwipeStartSec + deltaSec);
@@ -1719,10 +2047,36 @@
       const eff = Math.round(touchSwipeTargetSec - touchSwipeStartSec);
       const sign = eff >= 0 ? '+' : '';
       showSeekHud('center', `${fmtClock(touchSwipeTargetSec)} (${sign}${eff}s)`, 0);
+    } else if (touchSwipeMode === 'brightness') {
+      const h = Math.max(240, playerRoot?.clientHeight || window.innerHeight);
+      const next = Math.max(0.3, Math.min(1, touchSwipeStartVal - (dy / (h * 0.55)) * 0.7));
+      stageBrightness = Math.round(next * 100) / 100;
+      showSeekHud('center', appStore.t('player.brightnessHud', { pct: Math.round(stageBrightness * 100) }), 0);
+    } else if (touchSwipeMode === 'volume') {
+      const h = Math.max(240, playerRoot?.clientHeight || window.innerHeight);
+      const next = Math.max(0, Math.min(1, touchSwipeStartVal - dy / (h * 0.55)));
+      setVolumeVal(next);
+      showSeekHud(
+        'center',
+        muted || volume === 0
+          ? appStore.t('player.mutedHud')
+          : appStore.t('player.volumeHud', { pct: Math.round(volume * 100) }),
+        0,
+      );
     }
   }
 
   function onStagePointerUp(e: PointerEvent) {
+    if (e.pointerType === 'mouse') {
+      if (touchBoostActive && touchBoostIsMouse) {
+        endTouchBoost(false);
+      } else if (mouseBoostPending) {
+        clearTouchBoostTimer();
+        mouseBoostPending = false;
+        touchBoostPointerId = null;
+      }
+      return;
+    }
     if (e.pointerType !== 'touch') return;
     lastTouchTs = Date.now();
     if (!stageTouchStarted) return;
@@ -1736,11 +2090,15 @@
     clearTouchBoostTimer();
     touchBoostPointerId = null;
 
-    if (touchSwipeScrubbing) {
+    if (touchSwipeMode !== 'none') {
+      const mode = touchSwipeMode;
+      touchSwipeMode = 'none';
       touchSwipeScrubbing = false;
       touchSwipePreviewSec = null;
       suppressNextTapUntil = Date.now() + 350;
-      seekAbsoluteSec(touchSwipeTargetSec);
+      if (mode === 'seek') {
+        seekAbsoluteSec(touchSwipeTargetSec);
+      }
       if (seekFeedbackTimer) clearTimeout(seekFeedbackTimer);
       seekFeedbackTimer = setTimeout(() => (seekFeedback = null), 450);
       return;
@@ -1856,7 +2214,9 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      if (openMenu !== 'none') {
+      if (showShortcuts) {
+        showShortcuts = false;
+      } else if (openMenu !== 'none') {
         if (subMenu !== 'root') subMenu = 'root';
         else closeMenus();
       } else {
@@ -1982,14 +2342,48 @@
       e.preventDefault();
       setVolumeVal(volume - 0.05);
       showToast(`${Math.round(volume * 100)}%`, 900);
-    } else if (e.key === '>') {
+    } else if (e.key === '>' || e.key === ']') {
       e.preventDefault();
-      const next = SPEED_OPTIONS.find((r) => r > playbackRate) || 2;
+      const next = SPEED_OPTIONS.find((r) => r > playbackRate) || SPEED_OPTIONS[SPEED_OPTIONS.length - 1];
       setSpeed(next);
-    } else if (e.key === '<') {
+    } else if (e.key === '<' || e.key === '[') {
       e.preventDefault();
-      const next = [...SPEED_OPTIONS].reverse().find((r) => r < playbackRate) || 0.5;
+      const next = [...SPEED_OPTIONS].reverse().find((r) => r < playbackRate) || SPEED_OPTIONS[0];
       setSpeed(next);
+    } else if ((e.key === '\\' || e.key === 'z' || e.key === 'Z') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      setSpeed(1);
+    } else if (e.key === ',' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      stepFrame(-1);
+    } else if (e.key === '.' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      stepFrame(1);
+    } else if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if (e.shiftKey && prevMediaItem) switchEpisode(prevMediaItem);
+      else if (!e.shiftKey && pipSupported) void togglePip();
+    } else if (((e.key === 'N' && e.shiftKey) || e.key === 'PageDown') && nextMediaItem) {
+      e.preventDefault();
+      switchEpisode(nextMediaItem);
+    } else if (e.key === 'PageUp' && prevMediaItem) {
+      e.preventDefault();
+      switchEpisode(prevMediaItem);
+    } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      captureScreenshot();
+    } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      showStats = !showStats;
+      if (showStats) sampleLivePlaybackStats();
+    } else if ((e.key === 'a' || e.key === 'A') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      videoFit = videoFit === 'contain' ? 'cover' : 'contain';
+      savePlayerPrefs();
+      showToast(videoFit === 'cover' ? appStore.t('player.fitCover') : appStore.t('player.fitContain'));
+    } else if ((e.key === '?' || e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      showShortcuts = !showShortcuts;
     }
   }
 
@@ -2014,15 +2408,21 @@
     if (document.hidden) endTouchBoost(true);
   }
 
+  function onPageHideSave() {
+    persistResumeProgress(false);
+    stopSessionBeacon();
+  }
+
   onMount(() => {
+    loadPlayerPrefs();
     window.addEventListener('keydown', onCaptureKeyDown, true);
     window.addEventListener('keyup', onCaptureKeyUp, true);
     window.addEventListener('blur', onWindowBlur);
     document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
     document.addEventListener('webkitfullscreenchange', onFullscreenChange);
-    window.addEventListener('pagehide', stopSessionBeacon);
-    window.addEventListener('beforeunload', stopSessionBeacon);
+    window.addEventListener('pagehide', onPageHideSave);
+    window.addEventListener('beforeunload', onPageHideSave);
 
     statsTimer = setInterval(() => {
       if (!document.hidden && (showStats || isBufferingLoad)) {
@@ -2049,14 +2449,16 @@
   });
 
   onDestroy(() => {
+    clearAutoNext();
+    persistResumeProgress(false);
     window.removeEventListener('keydown', onCaptureKeyDown, true);
     window.removeEventListener('keyup', onCaptureKeyUp, true);
     window.removeEventListener('blur', onWindowBlur);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     document.removeEventListener('fullscreenchange', onFullscreenChange);
     document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
-    window.removeEventListener('pagehide', stopSessionBeacon);
-    window.removeEventListener('beforeunload', stopSessionBeacon);
+    window.removeEventListener('pagehide', onPageHideSave);
+    window.removeEventListener('beforeunload', onPageHideSave);
     if (statsTimer) clearInterval(statsTimer);
     if (hideControlsTimer) clearTimeout(hideControlsTimer);
     if (seekFeedbackTimer) clearTimeout(seekFeedbackTimer);
@@ -2065,12 +2467,20 @@
     if (singleTapTimer) clearTimeout(singleTapTimer);
     if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
     if (keySeekPreviewHoldTimer) clearTimeout(keySeekPreviewHoldTimer);
+    if (resumeBannerTimer) clearTimeout(resumeBannerTimer);
     if (previewAbortCtrl) previewAbortCtrl.abort();
     if (stageResizeObserver) {
       stageResizeObserver.disconnect();
       stageResizeObserver = null;
     }
     window.removeEventListener('resize', syncVideoGeometry);
+    try {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        for (const act of ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'seekto'] as const) {
+          navigator.mediaSession.setActionHandler(act, null);
+        }
+      }
+    } catch {}
     forceStopAllMedia();
     for (const u of blobUrls) URL.revokeObjectURL(u);
     for (const u of previewThumbCache.values()) URL.revokeObjectURL(u);
@@ -2085,6 +2495,7 @@
   bind:this={playerRoot}
   role="application"
   oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
+  onwheel={onStageWheel}
   onpointermove={(e) => {
     if (e.pointerType === 'mouse' && !isLocked) revealControls(true);
     onStagePointerMove(e);
@@ -2093,6 +2504,7 @@
   onpointercancel={() => {
     stageTouchStarted = false;
     endTouchBoost(true);
+    touchSwipeMode = 'none';
     touchSwipeScrubbing = false;
     touchSwipePreviewSec = null;
   }}
@@ -2113,10 +2525,16 @@
     oncanplay={onVideoCanPlay}
     onplaying={onVideoPlaying}
     onpause={onVideoPause}
-    onended={() => { isPlaying = false; controlsVisible = true; }}
+    onended={() => {
+      isPlaying = false;
+      controlsVisible = true;
+      persistResumeProgress(true);
+      startAutoNextCountdown();
+    }}
     onwaiting={onVideoWaiting}
     onerror={onVideoError}
     onratechange={() => { if (videoEl && !touchBoostActive) playbackRate = videoEl.playbackRate; }}
+    style={stageBrightness < 0.995 ? `filter: brightness(${stageBrightness});` : undefined}
     class="h-full w-full bg-[#0F0F10] {videoFit === 'cover' ? 'object-cover' : 'object-contain'}"
   ></video>
 
@@ -2276,7 +2694,7 @@
               <div class="px-2 pb-1 text-xs font-medium text-white/50">{appStore.t('player.videoFit')}</div>
               <button
                 type="button"
-                onclick={() => (videoFit = 'contain')}
+                onclick={() => { videoFit = 'contain'; savePlayerPrefs(); }}
                 class="flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-left transition hover:bg-white/10 {videoFit === 'contain' ? 'font-semibold text-white' : 'text-white/75'}"
               >
                 <span class="truncate">{appStore.t('player.fitContain')}</span>
@@ -2284,7 +2702,7 @@
               </button>
               <button
                 type="button"
-                onclick={() => (videoFit = 'cover')}
+                onclick={() => { videoFit = 'cover'; savePlayerPrefs(); }}
                 class="flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-left transition hover:bg-white/10 {videoFit === 'cover' ? 'font-semibold text-white' : 'text-white/75'}"
               >
                 <span class="truncate">{appStore.t('player.fitCover')}</span>
@@ -2293,7 +2711,7 @@
             </div>
           </div>
 
-          <!-- 底部操作行：倍速 / 快进 / 悬浮播放信息开关 -->
+          <!-- 底部操作行：倍速 / 快进 / 截图 / 播放信息 / 快捷键 -->
           <div class="space-y-0.5 border-t border-white/10 pt-2">
             <button
               type="button"
@@ -2320,6 +2738,17 @@
             <button
               type="button"
               onclick={() => {
+                closeMenus();
+                captureScreenshot();
+              }}
+              class="flex w-full items-center justify-between rounded-lg px-2 py-1.5 transition hover:bg-white/10"
+            >
+              <span class="text-white/90">{appStore.t('player.screenshotBtn')}</span>
+              <span class="font-mono text-[11px] text-white/50">S</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => {
                 showStats = !showStats;
                 if (showStats) sampleLivePlaybackStats();
                 closeMenus();
@@ -2328,6 +2757,17 @@
             >
               <span class="text-white/90">{appStore.t('player.playbackInfo')}</span>
               <span class="text-xs text-white/60">{liveHeight || probedHeight ? `${liveHeight || probedHeight}p` : probedContainer || '—'}</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => {
+                closeMenus();
+                showShortcuts = true;
+              }}
+              class="hidden w-full items-center justify-between rounded-lg px-2 py-1.5 transition hover:bg-white/10 sm:flex"
+            >
+              <span class="text-white/90">{appStore.t('player.shortcutsBtn')}</span>
+              <span class="font-mono text-[11px] text-white/50">?</span>
             </button>
           </div>
         {:else if subMenu === 'speed'}
@@ -2364,7 +2804,7 @@
             {#each SKIP_OPTIONS as s}
               <button
                 type="button"
-                onclick={() => { skipIntervalSec = s; subMenu = 'root'; }}
+                onclick={() => { skipIntervalSec = s; savePlayerPrefs(); subMenu = 'root'; }}
                 class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {skipIntervalSec === s ? 'font-semibold text-white' : 'text-white/75'}"
               >
                 <span>{s}s</span>
@@ -2526,7 +2966,7 @@
             ] as sz}
               <button
                 type="button"
-                onclick={() => (subScale = sz.v)}
+                onclick={() => { subScale = sz.v; savePlayerPrefs(); }}
                 class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {subScale === sz.v ? 'font-semibold text-white' : 'text-white/75'}"
               >
                 <span>{sz.label}</span>
@@ -2738,6 +3178,21 @@
       <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} flex items-center justify-between gap-1.5 sm:gap-2">
         <!-- 左下角：播放/暂停 + 后退 + 前进 + 音量（移动端单点静音，桌面端悬停平滑展开滑块） -->
         <div class="flex items-center gap-0.5 sm:gap-1.5">
+          {#if playlist.length > 1 && onSelectMedia}
+            <button
+              type="button"
+              disabled={!prevMediaItem}
+              onclick={() => switchEpisode(prevMediaItem)}
+              title={`${appStore.t('player.prevEp')} (Shift+P)`}
+              aria-label={appStore.t('player.prevEp')}
+              class="cinema-icon-btn text-white/90 disabled:opacity-30"
+            >
+              <svg viewBox="0 0 24 24" class="cinema-svg" fill="currentColor">
+                <rect x="5" y="6" width="2.2" height="12" rx="1" />
+                <path d="M18.2 6.8c0-.8-.9-1.3-1.6-.86l-7.8 5.2a1 1 0 0 0 0 1.72l7.8 5.2c.7.44 1.6-.06 1.6-.86V6.8Z" />
+              </svg>
+            </button>
+          {/if}
           <button
             type="button"
             onclick={togglePlay}
@@ -2762,6 +3217,21 @@
               </svg>
             </span>
           </button>
+          {#if playlist.length > 1 && onSelectMedia}
+            <button
+              type="button"
+              disabled={!nextMediaItem}
+              onclick={() => switchEpisode(nextMediaItem)}
+              title={`${appStore.t('player.nextEp')} (Shift+N)`}
+              aria-label={appStore.t('player.nextEp')}
+              class="cinema-icon-btn text-white/90 disabled:opacity-30"
+            >
+              <svg viewBox="0 0 24 24" class="cinema-svg" fill="currentColor">
+                <rect x="16.8" y="6" width="2.2" height="12" rx="1" />
+                <path d="M5.8 6.8c0-.8.9-1.3 1.6-.86l7.8 5.2a1 1 0 0 1 0 1.72l-7.8 5.2c-.7.44-1.6-.06-1.6-.86V6.8Z" />
+              </svg>
+            </button>
+          {/if}
 
           <button
             type="button"
@@ -2943,21 +3413,117 @@
     </div>
   {/if}
 
-  <!-- 移动端纯触屏长按倍速指示胶囊（支持按住左右滑调速） -->
+  <!-- 触屏 / 鼠标长按倍速指示胶囊 -->
   {#if touchBoostActive}
     <div
       class="cinema-glass pointer-events-none absolute left-1/2 z-35 flex -translate-x-1/2 flex-col items-center gap-0.5 rounded-2xl px-4 py-1.5 text-xs font-semibold text-white shadow-xl"
       style="top: calc(max(0.75rem, env(safe-area-inset-top)) + 2.75rem);"
     >
       <div class="flex items-center gap-2">
-        <span class="text-white/45">‹</span>
+        {#if !touchBoostIsMouse}<span class="text-white/45">‹</span>{/if}
         <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 animate-pulse text-[#E50914]" fill="currentColor">
           <path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z" />
         </svg>
         <span class="tabular-nums">{appStore.t('player.fastForwarding', { rate: fmtBoostRate(touchBoostRate) })}</span>
-        <span class="text-white/45">›</span>
+        {#if !touchBoostIsMouse}<span class="text-white/45">›</span>{/if}
       </div>
-      <div class="text-[10px] font-normal text-white/55">{appStore.t('player.touchBoostSlideHint')}</div>
+      {#if !touchBoostIsMouse}
+        <div class="text-[10px] font-normal text-white/55">{appStore.t('player.touchBoostSlideHint')}</div>
+      {/if}
+    </div>
+  {/if}
+
+  <!-- 断点续播恢复胶囊（左下角非打扰提示 + 一键从头播放） -->
+  {#if resumeBanner && !isLocked}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div
+      onpointerdown={(e) => e.stopPropagation()}
+      onpointerup={(e) => e.stopPropagation()}
+      onclick={(e) => e.stopPropagation()}
+      class="cinema-glass absolute left-4 z-35 flex items-center gap-2.5 rounded-full px-3.5 py-1.5 text-xs text-white shadow-xl sm:left-6"
+      style="bottom: calc(max(5.2rem, {footerHeight + 16}px) + env(safe-area-inset-bottom));"
+    >
+      <span class="tabular-nums text-white/85">{appStore.t('player.resumedFrom', { time: fmtClock(resumeBanner.sec) })}</span>
+      <button
+        type="button"
+        onclick={() => {
+          resumeBanner = null;
+          persistResumeProgress(true);
+          seekAbsoluteSec(0);
+        }}
+        class="rounded-full bg-white/15 px-2.5 py-0.5 font-medium text-white transition hover:bg-white/25"
+      >{appStore.t('player.restartFromZero')}</button>
+      <button
+        type="button"
+        onclick={() => (resumeBanner = null)}
+        class="text-white/55 hover:text-white"
+        aria-label={appStore.t('common.close')}
+      >✕</button>
+    </div>
+  {/if}
+
+  <!-- 剧集自动连播倒计时浮层 -->
+  {#if autoNextCountdown !== null && nextMediaItem}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div
+      onpointerdown={(e) => e.stopPropagation()}
+      onpointerup={(e) => e.stopPropagation()}
+      onclick={(e) => e.stopPropagation()}
+      class="cinema-glass absolute right-4 z-35 flex max-w-[min(360px,calc(100vw-2rem))] items-center gap-2.5 rounded-2xl px-4 py-2.5 text-xs text-white shadow-xl sm:right-6"
+      style="bottom: calc(max(5.2rem, {footerHeight + 16}px) + env(safe-area-inset-bottom));"
+    >
+      <span class="min-w-0 flex-1 truncate text-white/90">
+        {appStore.t('player.upNextCountdown', { sec: autoNextCountdown, name: nextMediaItem.name })}
+      </span>
+      <button
+        type="button"
+        onclick={() => switchEpisode(nextMediaItem)}
+        class="shrink-0 rounded-full bg-[#E50914] px-3 py-1 font-medium text-white transition hover:brightness-110"
+      >{appStore.t('player.playNow')}</button>
+      <button
+        type="button"
+        onclick={clearAutoNext}
+        class="shrink-0 rounded-full bg-white/12 px-2.5 py-1 text-white/80 transition hover:bg-white/20"
+      >{appStore.t('common.cancel')}</button>
+    </div>
+  {/if}
+
+  <!-- 播放器快捷键速查浮层 (? / H) -->
+  {#if showShortcuts}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div
+      onpointerdown={(e) => e.stopPropagation()}
+      onpointerup={(e) => e.stopPropagation()}
+      onclick={(e) => { e.stopPropagation(); showShortcuts = false; }}
+      class="absolute inset-0 z-45 flex items-center justify-center bg-black/55 p-4"
+    >
+      <div
+        onclick={(e) => e.stopPropagation()}
+        class="cinema-glass w-full max-w-md rounded-2xl p-4 text-xs text-white shadow-2xl"
+      >
+        <div class="mb-2.5 flex items-center justify-between border-b border-white/10 pb-2">
+          <span class="text-sm font-semibold">{appStore.t('player.shortcutsTitle')}</span>
+          <button
+            type="button"
+            onclick={() => (showShortcuts = false)}
+            class="flex h-6 w-6 items-center justify-center rounded-full text-white/65 hover:bg-white/10 hover:text-white"
+            aria-label={appStore.t('common.close')}
+          >✕</button>
+        </div>
+        <div class="divide-y divide-white/[0.06]">
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scPlayPause')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">Space / K</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scSeek')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">← / → · J / L · 0-9</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scBoost')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">Hold Click / Touch</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scSpeed')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">[ / ] · \ / Z</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scFrame')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">, / .</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scVolume')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">↑ / ↓ · Wheel · M</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scScreen')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">F / P / A</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scTools')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">C / S / I</kbd></div>
+          {#if playlist.length > 1}
+            <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scPlaylist')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">Shift+P / Shift+N</kbd></div>
+          {/if}
+        </div>
+      </div>
     </div>
   {/if}
 

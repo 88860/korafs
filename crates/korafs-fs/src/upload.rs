@@ -8,7 +8,6 @@ use korafs_core::context::CoreState;
 use korafs_core::error::AppError;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::time::UNIX_EPOCH;
 
 #[derive(Deserialize)]
 pub struct InitUploadReq {
@@ -540,12 +539,19 @@ pub async fn abort_upload(
 pub struct SaveRawQuery {
     pub mount: String,
     pub path: String,
+    #[serde(default)]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub expected_mtime: Option<i64>,
+    #[serde(default, deserialize_with = "korafs_core::http_stream::deserialize_lenient_bool")]
+    pub force: bool,
 }
 
-/// 供在线 Office / 表格 / Word / 文档编辑器原子写回二进制文件并真实校验落盘大小与 mtime
+/// 供在线 Office / 表格 / Word / 文档编辑器原子写回二进制文件，并执行乐观锁与落盘大小/版本校验
 pub async fn save_raw_binary(
     user: AuthUser,
     State(core): State<CoreState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SaveRawQuery>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -555,6 +561,15 @@ pub async fn save_raw_binary(
     }
     if clean_rel.is_empty() || dst_full.is_dir() {
         return Err(AppError::BadRequest("保存目标必须是有效文件路径".into()));
+    }
+    if !q.force {
+        let hdr_ver = headers
+            .get("x-expected-version")
+            .or_else(|| headers.get(axum::http::header::IF_MATCH))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let exp_ver = q.expected_version.as_deref().or(hdr_ver.as_deref());
+        crate::ops::verify_optimistic_lock(&dst_full, exp_ver, q.expected_mtime).await?;
     }
     if let Some(parent) = dst_full.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -576,16 +591,12 @@ pub async fn save_raw_binary(
     if meta.len() != body.len() as u64 {
         return Err(AppError::Internal("Saved file size verification mismatch".into()));
     }
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let (version, mtime, size) = korafs_core::http_stream::file_version_info(&meta);
     Ok(Json(serde_json::json!({
         "ok": true,
         "path": clean_rel,
-        "size": meta.len(),
+        "size": size,
         "mtime": mtime,
+        "version": version,
     })))
 }
