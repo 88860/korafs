@@ -208,7 +208,7 @@
   let matchedMeta = $state<{ imdbId?: string | null; englishTitle?: string | null } | null>(null);
   let saveBesideVideo = $state(false);
 
-  // 移动端纯触屏长按倍速（支持左右滑调速 + 下滑锁定倍速）+ 桌面左键长按倍速/下滑锁定 + 横向 Seek + 纵向亮度/音量
+  // 移动端纯触屏长按倍速（左右滑调速 + 下滑锁定倍速 + 再次长按取消）+ 桌面左键长按倍速/锁定 + 横向 Seek + 纵向亮度/音量
   const TOUCH_BOOST_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4];
   const BOOST_LOCK_THRESHOLD_PX = 64;
   const BOOST_LOCK_HYSTERESIS_PX = 48;
@@ -219,8 +219,7 @@
   let touchBoostWillLock = $state(false);
   let speedBoostLocked = $state(false);
   let lockedBoostReturnRate = $state(1);
-  let lockConfirmBurst = $state<{ rate: number; seq: number } | null>(null);
-  let lockConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let boostUnlockHoldConsumed = false;
   let centerTapFeedback = $state<{ kind: 'play' | 'pause'; seq: number } | null>(null);
   let centerTapTimer: ReturnType<typeof setTimeout> | null = null;
   let touchBoostTimer: ReturnType<typeof setTimeout> | null = null;
@@ -251,7 +250,10 @@
   let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
 
   const boostLockProgress = $derived(Math.max(0, Math.min(1, touchBoostDragY / BOOST_LOCK_THRESHOLD_PX)));
-  const boostCapsuleOffsetY = $derived(Math.min(28, touchBoostDragY * 0.34));
+  // 渐近阻尼橡胶带位移（整体平滑下移，零元素重叠）
+  const boostCapsuleOffsetY = $derived(
+    touchBoostDragY <= 0 ? 0 : Math.round(18 * (1 - Math.exp(-touchBoostDragY / 44)) * 10) / 10,
+  );
 
   // PC 端键盘左右键快进/快退状态机（捕获阶段接管 + 连按累加防抖 + 长按平滑步进 + 进度条实时联动）
   let keySeekActive = false;
@@ -521,7 +523,6 @@
     if (!item || !onSelectMedia) return;
     clearAutoNext();
     speedBoostLocked = false;
-    lockConfirmBurst = null;
     persistResumeProgress(false);
     onSelectMedia(item.mount || mount, item.path);
   }
@@ -863,7 +864,6 @@
 
   function setSpeed(rate: number) {
     speedBoostLocked = false;
-    lockConfirmBurst = null;
     playbackRate = rate;
     if (videoEl) {
       const v = videoEl as any;
@@ -874,12 +874,20 @@
     showToast(appStore.t('player.speedNotice', { rate }));
   }
 
-  function unlockBoostSpeed() {
+  function cancelLockedBoostSpeed() {
     const target = lockedBoostReturnRate && lockedBoostReturnRate !== playbackRate ? lockedBoostReturnRate : 1;
     speedBoostLocked = false;
-    lockConfirmBurst = null;
-    setSpeed(target);
-    try { navigator.vibrate?.(8); } catch {}
+    playbackRate = target;
+    if (videoEl) {
+      const v = videoEl as any;
+      if ('preservesPitch' in v) v.preservesPitch = true;
+      else if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = true;
+      videoEl.playbackRate = target;
+    }
+    boostUnlockHoldConsumed = true;
+    suppressNextTapUntil = Date.now() + 480;
+    showToast(appStore.t('player.speedUnlockedNotice', { rate: fmtBoostRate(target) }));
+    try { navigator.vibrate?.(12); } catch {}
   }
 
   function triggerCenterTapFeedback(kind: 'play' | 'pause') {
@@ -1988,7 +1996,6 @@
     if (shouldLock) {
       if (finalRate === 1) {
         speedBoostLocked = false;
-        lockConfirmBurst = null;
         playbackRate = 1;
         if (videoEl) videoEl.playbackRate = 1;
         showToast(appStore.t('player.speedNotice', { rate: 1 }));
@@ -2002,12 +2009,6 @@
           else if ('webkitPreservesPitch' in vAny) vAny.webkitPreservesPitch = true;
           videoEl.playbackRate = finalRate;
         }
-        lockConfirmBurst = { rate: finalRate, seq: Date.now() };
-        if (lockConfirmTimer) clearTimeout(lockConfirmTimer);
-        lockConfirmTimer = setTimeout(() => {
-          lockConfirmBurst = null;
-          lockConfirmTimer = null;
-        }, 900);
         try { navigator.vibrate?.(12); } catch {}
       }
       suppressNextTapUntil = Date.now() + 450;
@@ -2052,10 +2053,11 @@
     }
     if (loadError) return;
 
-    // 桌面鼠标左键长按（>=380ms）临时倍速（支持左右调速与下滑锁定），短按零延迟保持原单击暂停/双击全屏
+    // 桌面鼠标左键长按（>=380ms）：已锁定时再次长按取消固定倍速，未锁定时临时倍速（支持左右调速与下滑锁定）
     if (e.pointerType === 'mouse') {
       if (e.button !== 0 || !videoEl || videoEl.paused || isBufferingLoad) return;
       clearTouchBoostTimer();
+      boostUnlockHoldConsumed = false;
       mouseBoostPending = true;
       touchBoostPointerId = e.pointerId;
       mouseStartX = e.clientX;
@@ -2065,6 +2067,12 @@
       touchBoostTimer = setTimeout(() => {
         touchBoostTimer = null;
         if (isDestroyed || !mouseBoostPending || !videoEl || videoEl.paused || touchBoostPointerId !== e.pointerId) return;
+        if (speedBoostLocked) {
+          mouseBoostPending = false;
+          touchBoostPointerId = null;
+          cancelLockedBoostSpeed();
+          return;
+        }
         touchBoostPreRate = videoEl.playbackRate || playbackRate || 1;
         touchBoostBaseRate = touchBoostPreRate >= 2 ? 3 : 2;
         touchBoostRate = touchBoostBaseRate;
@@ -2086,6 +2094,7 @@
     lastTouchTs = Date.now();
 
     clearTouchBoostTimer();
+    boostUnlockHoldConsumed = false;
     stageTouchStarted = true;
     touchBoostPointerId = e.pointerId;
     touchStartX = e.clientX;
@@ -2099,6 +2108,11 @@
       touchBoostTimer = setTimeout(() => {
         touchBoostTimer = null;
         if (isDestroyed || !videoEl || videoEl.paused || touchSwipeScrubbing || touchSwipeMode !== 'none' || touchBoostPointerId !== e.pointerId) return;
+        if (speedBoostLocked) {
+          touchBoostPointerId = null;
+          cancelLockedBoostSpeed();
+          return;
+        }
         touchBoostPreRate = videoEl.playbackRate || playbackRate || 1;
         touchBoostBaseRate = touchBoostPreRate >= 2 ? 3 : 2;
         touchBoostRate = touchBoostBaseRate;
@@ -2195,6 +2209,10 @@
 
   function onStagePointerUp(e: PointerEvent) {
     if (e.pointerType === 'mouse') {
+      if (boostUnlockHoldConsumed) {
+        boostUnlockHoldConsumed = false;
+        return;
+      }
       if (touchBoostActive && touchBoostIsMouse) {
         endTouchBoost(false);
       } else if (mouseBoostPending) {
@@ -2206,6 +2224,11 @@
     }
     if (e.pointerType !== 'touch') return;
     lastTouchTs = Date.now();
+    if (boostUnlockHoldConsumed) {
+      boostUnlockHoldConsumed = false;
+      stageTouchStarted = false;
+      return;
+    }
     if (!stageTouchStarted) return;
     if (touchBoostPointerId !== null && e.pointerId !== touchBoostPointerId) return;
     stageTouchStarted = false;
@@ -2609,7 +2632,6 @@
     if (seekFeedbackTimer) clearTimeout(seekFeedbackTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
     if (lockHintTimer) clearTimeout(lockHintTimer);
-    if (lockConfirmTimer) clearTimeout(lockConfirmTimer);
     if (centerTapTimer) clearTimeout(centerTapTimer);
     if (singleTapTimer) clearTimeout(singleTapTimer);
     if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
@@ -3316,23 +3338,8 @@
 
       <!-- 底部单行控制栏（所有图标、音量容器、时间读数与倍速胶囊严格等高对齐 --cinema-btn） -->
       <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} cinema-controls-row flex items-center justify-between gap-2">
-        <!-- 左下角：上一集/播放暂停/下一集 + 音量 + 内联时间读数 -->
+        <!-- 左下角：播放暂停 + 音量 + 内联时间读数 -->
         <div class="flex h-full min-w-0 items-center gap-0.5 sm:gap-1">
-          {#if playlist.length > 1 && onSelectMedia}
-            <button
-              type="button"
-              disabled={!prevMediaItem}
-              onclick={() => switchEpisode(prevMediaItem)}
-              title={`${appStore.t('player.prevEp')} (Shift+P)`}
-              aria-label={appStore.t('player.prevEp')}
-              class="cinema-icon-btn shrink-0 text-white/90 disabled:opacity-30"
-            >
-              <svg viewBox="0 0 24 24" class="cinema-svg" fill="currentColor">
-                <rect x="5" y="6" width="2.2" height="12" rx="1" />
-                <path d="M18.2 6.8c0-.8-.9-1.3-1.6-.86l-7.8 5.2a1 1 0 0 0 0 1.72l7.8 5.2c.7.44 1.6-.06 1.6-.86V6.8Z" />
-              </svg>
-            </button>
-          {/if}
           <button
             type="button"
             onclick={togglePlay}
@@ -3357,21 +3364,6 @@
               </svg>
             </span>
           </button>
-          {#if playlist.length > 1 && onSelectMedia}
-            <button
-              type="button"
-              disabled={!nextMediaItem}
-              onclick={() => switchEpisode(nextMediaItem)}
-              title={`${appStore.t('player.nextEp')} (Shift+N)`}
-              aria-label={appStore.t('player.nextEp')}
-              class="cinema-icon-btn shrink-0 text-white/90 disabled:opacity-30"
-            >
-              <svg viewBox="0 0 24 24" class="cinema-svg" fill="currentColor">
-                <rect x="16.8" y="6" width="2.2" height="12" rx="1" />
-                <path d="M5.8 6.8c0-.8.9-1.3 1.6-.86l7.8 5.2a1 1 0 0 1 0 1.72l-7.8 5.2c-.7.44-1.6-.06-1.6-.86V6.8Z" />
-              </svg>
-            </button>
-          {/if}
 
           <!-- 音量按钮 + 桌面悬停横向展开白色音量条 -->
           <div
@@ -3540,106 +3532,75 @@
     </div>
   {/if}
 
-  <!-- 触屏 / 鼠标长按倍速指示胶囊 + 下滑锁定倍速交互动效区 -->
+  <!-- 触屏 / 鼠标长按倍速一体变形胶囊（单容器橡胶阻尼下滑 + 内嵌进度条与锁扣态平滑切换，绝零重叠） -->
   {#if touchBoostActive}
     <div
-      class="pointer-events-none absolute left-1/2 z-35 flex -translate-x-1/2 flex-col items-center"
+      class="cinema-boost-enter pointer-events-none absolute left-1/2 z-35 -translate-x-1/2"
       style="top: calc(max(0.75rem, env(safe-area-inset-top)) + 2.65rem);"
     >
-      <!-- 主倍速胶囊（随下滑阻尼跟随，进入锁定区时微放大高亮） -->
       <div
-        class="cinema-boost-pill cinema-glass flex flex-col items-center gap-0.5 rounded-2xl px-4 py-1.5 text-xs font-semibold text-white shadow-xl transition-[border-color,box-shadow] duration-150 {touchBoostWillLock ? 'border-[#ff4d57]/70 shadow-[0_8px_28px_rgba(229,9,20,0.38)]' : ''}"
-        style="transform: translateY({boostCapsuleOffsetY}px) scale({touchBoostWillLock ? 1.04 : 1});"
+        class="cinema-boost-card min-w-[172px] overflow-hidden rounded-2xl border backdrop-blur-2xl transition-[border-color,background-color,box-shadow] duration-200 {touchBoostWillLock ? 'border-[#ff4d57]/65 bg-[#1b1114]/92 shadow-[0_12px_32px_rgba(229,9,20,0.34)]' : 'border-white/14 bg-[#121216]/88 shadow-[0_10px_28px_rgba(0,0,0,0.48)]'}"
+        style="transform: translate3d(0, {boostCapsuleOffsetY}px, 0) scale({touchBoostWillLock ? 1.03 : 1});"
       >
-        <div class="flex items-center gap-2">
-          <span class="text-white/45 transition-opacity {touchBoostWillLock ? 'opacity-20' : 'opacity-100'}">‹</span>
-          <svg viewBox="0 0 24 24" class="cinema-ff-pulse h-3.5 w-3.5 text-[#E50914]" fill="currentColor">
-            <path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z" />
+        <!-- 上半区：实时倍速读数 + 顺滑双三角快进波纹 -->
+        <div class="flex items-center justify-center gap-2 px-4 pt-2 pb-1.5 text-xs font-semibold text-white">
+          <span
+            class="text-white/40 transition-opacity duration-150"
+            style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
+          >‹</span>
+          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-[#ff3b45]" fill="currentColor">
+            <path class="cinema-ff-tri-1" d="M4 17.5L12 12L4 6.5v11z" />
+            <path class="cinema-ff-tri-2" d="M12.5 17.5L20.5 12L12.5 6.5v11z" />
           </svg>
-          <span class="tabular-nums">{appStore.t('player.fastForwarding', { rate: fmtBoostRate(touchBoostRate) })}</span>
-          <span class="text-white/45 transition-opacity {touchBoostWillLock ? 'opacity-20' : 'opacity-100'}">›</span>
+          <span class="tabular-nums tracking-tight">{appStore.t('player.fastForwarding', { rate: fmtBoostRate(touchBoostRate) })}</span>
+          <span
+            class="text-white/40 transition-opacity duration-150"
+            style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
+          >›</span>
         </div>
-        <div class="text-[10px] font-normal text-white/55">{appStore.t('player.touchBoostSlideHint')}</div>
-      </div>
 
-      <!-- 动态引导下滑箭头流 -->
-      <div
-        class="mt-1 flex flex-col items-center -space-y-1.5 transition-opacity duration-150"
-        style="transform: translateY({boostCapsuleOffsetY * 0.55}px); opacity: {touchBoostWillLock ? 0.15 : Math.max(0.28, 0.9 - boostLockProgress * 0.55)};"
-      >
-        <svg viewBox="0 0 16 10" class="cinema-chevron-1 h-2.5 w-3.5 text-white/70" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 2.5L8 7.5L13 2.5" />
-        </svg>
-        <svg viewBox="0 0 16 10" class="cinema-chevron-2 h-2.5 w-3.5 text-white/70" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 2.5L8 7.5L13 2.5" />
-        </svg>
-      </div>
-
-      <!-- 下滑锁定目标靶区（环形进度实时填充 + 锁扣闭合弹性吸附） -->
-      <div
-        class="cinema-lock-target mt-1 flex items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-medium backdrop-blur-xl transition-[background-color,border-color,color,box-shadow] duration-150 {touchBoostWillLock ? 'is-armed border-[#ff4d57]/85 bg-[#E50914]/90 text-white shadow-[0_8px_28px_rgba(229,9,20,0.52)]' : 'border-white/15 bg-[#121216]/82 text-white/82 shadow-lg'}"
-        style="transform: translateY({Math.max(0, (1 - boostLockProgress) * 4)}px) scale({touchBoostWillLock ? 1.08 : 0.94 + boostLockProgress * 0.1});"
-      >
-        <span class="relative flex h-5 w-5 shrink-0 items-center justify-center">
-          <!-- 环形下滑进度条（周长 56.55） -->
-          <svg viewBox="0 0 22 22" class="absolute inset-0 h-full w-full -rotate-90">
-            <circle cx="11" cy="11" r="9" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.8" />
-            <circle
-              cx="11"
-              cy="11"
-              r="9"
-              fill="none"
-              stroke={touchBoostWillLock ? '#ffffff' : '#ff4d57'}
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-dasharray="56.55"
-              stroke-dashoffset={56.55 * (1 - boostLockProgress)}
-            />
-          </svg>
-          {#if touchBoostWillLock}
-            <svg viewBox="0 0 24 24" class="h-3 w-3 text-white" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
-            </svg>
-          {:else}
-            <svg viewBox="0 0 24 24" class="h-3 w-3 text-white/85" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
-            </svg>
-          {/if}
-        </span>
-        <span class="whitespace-nowrap tabular-nums">
-          {touchBoostWillLock
-            ? appStore.t('player.releaseToLock', { rate: fmtBoostRate(touchBoostRate) })
-            : appStore.t('player.slideDownToLock')}
-        </span>
+        <!-- 下半区：一体内嵌下滑锁定轨（丝滑横向液态填充 + 锁扣图标自然闭合） -->
+        <div class="relative flex items-center justify-center gap-1.5 border-t border-white/10 px-3.5 py-1.5 text-[11px] font-medium">
+          <!-- 下滑进度液态底纹 -->
+          <div
+            class="pointer-events-none absolute inset-0 origin-left transition-[background-color] duration-150 {touchBoostWillLock ? 'bg-[#E50914]/88' : 'bg-[#E50914]/28'}"
+            style="transform: scaleX({touchBoostWillLock ? 1 : boostLockProgress});"
+          ></div>
+          <span class="relative z-10 flex items-center gap-1.5 whitespace-nowrap tabular-nums transition-colors duration-150 {touchBoostWillLock ? 'text-white' : 'text-white/78'}">
+            {#if touchBoostWillLock}
+              <svg viewBox="0 0 24 24" class="cinema-lock-icon-pop h-3.5 w-3.5 shrink-0 text-white" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </svg>
+              <span>{appStore.t('player.releaseToLock', { rate: fmtBoostRate(touchBoostRate) })}</span>
+            {:else}
+              <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-white/75" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
+              </svg>
+              <span>{appStore.t('player.slideDownToLock')}</span>
+              <svg viewBox="0 0 14 14" class="cinema-down-nudge h-3 w-3 shrink-0 text-white/55" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 5.25L7 8.75L10.5 5.25" />
+              </svg>
+            {/if}
+          </span>
+        </div>
       </div>
     </div>
   {/if}
 
-  <!-- 已锁定倍速常驻胶囊（松手锁定后弹性落位，点击一键恢复原速） -->
+  <!-- 已锁定倍速常驻轻量胶囊（松手后轻盈落位，再次长按屏幕即可取消锁定恢复原速） -->
   {#if speedBoostLocked && !touchBoostActive && !isLocked && !toastNotice && playbackRate !== 1}
     <div
       class="pointer-events-none absolute left-1/2 z-35 -translate-x-1/2 transition-[top] duration-200"
       style="top: calc(max(0.75rem, env(safe-area-inset-top)) + {controlsVisible ? '2.85rem' : '0.75rem'});"
     >
-      {#if lockConfirmBurst}
-        {#key lockConfirmBurst.seq}
-          <span class="cinema-lock-ring pointer-events-none absolute inset-0 rounded-full"></span>
-        {/key}
-      {/if}
-      <button
-        type="button"
-        onpointerdown={(e) => e.stopPropagation()}
-        onpointerup={(e) => e.stopPropagation()}
-        onclick={(e) => { e.stopPropagation(); unlockBoostSpeed(); }}
-        class="cinema-locked-speed-pill cinema-glass pointer-events-auto relative flex items-center gap-2 rounded-full border-[#ff4d57]/35 px-3.5 py-1.5 text-xs font-medium text-white shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition hover:border-[#ff4d57]/65 hover:bg-[#1b1b22]/95 active:scale-95"
-      >
-        <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-[#ff4d57]" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <div class="cinema-locked-speed-pill cinema-glass flex h-7 items-center gap-1.5 rounded-full border-[#ff4d57]/30 px-3 text-[11.5px] font-medium text-white shadow-[0_6px_20px_rgba(0,0,0,0.42)]">
+        <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-[#ff4d57]" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
         </svg>
         <span class="font-semibold tabular-nums">{appStore.t('player.speedLockedPill', { rate: fmtBoostRate(playbackRate) })}</span>
-        <span class="h-3 w-px bg-white/18"></span>
-        <span class="text-[11px] text-white/65">{appStore.t('player.tapToUnlockSpeed')}</span>
-      </button>
+        <span class="text-white/30">·</span>
+        <span class="text-[11px] text-white/65">{appStore.t('player.holdToUnlockSpeed')}</span>
+      </div>
     </div>
   {/if}
 
@@ -4004,101 +3965,75 @@
     }
   }
 
-  /* 长按倍速胶囊入场 + 快进脉冲 + 下滑锁定引导与锁扣弹跳动效（不设 forwards，避免覆盖下滑实时 inline transform） */
-  .cinema-boost-pill {
-    animation: cinema-boost-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: transform;
+  /* 长按倍速一体胶囊动效（柔滑入场 + 双三角阶梯波纹 + 锁扣轻弹 + 锁定落位） */
+  .cinema-boost-enter {
+    animation: cinema-boost-enter 200ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-  @keyframes cinema-boost-in {
+  @keyframes cinema-boost-enter {
     from {
       opacity: 0;
-      transform: translateY(-8px) scale(0.88);
+      transform: translateY(-6px) scale(0.92);
     }
     to {
       opacity: 1;
       transform: translateY(0) scale(1);
     }
   }
-  .cinema-ff-pulse {
-    animation: cinema-ff-pulse 900ms ease-in-out infinite;
-  }
-  @keyframes cinema-ff-pulse {
-    0%, 100% {
-      opacity: 1;
-      transform: translateX(0);
-    }
-    50% {
-      opacity: 0.65;
-      transform: translateX(1.5px);
-    }
-  }
-  .cinema-chevron-1 {
-    animation: cinema-chevron-flow 1.15s ease-in-out infinite;
-  }
-  .cinema-chevron-2 {
-    animation: cinema-chevron-flow 1.15s ease-in-out 0.22s infinite;
-  }
-  @keyframes cinema-chevron-flow {
-    0% {
-      opacity: 0.2;
-      transform: translateY(-2px);
-    }
-    50% {
-      opacity: 0.95;
-      transform: translateY(2px);
-    }
-    100% {
-      opacity: 0.2;
-      transform: translateY(5px);
-    }
-  }
-  .cinema-lock-target {
+  .cinema-boost-card {
     will-change: transform;
   }
-  .cinema-lock-target.is-armed {
-    animation: cinema-lock-snap 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  .cinema-ff-tri-1 {
+    animation: cinema-ff-wave 960ms ease-in-out infinite;
   }
-  @keyframes cinema-lock-snap {
-    0% {
-      transform: scale(0.96);
+  .cinema-ff-tri-2 {
+    animation: cinema-ff-wave 960ms ease-in-out 180ms infinite;
+  }
+  @keyframes cinema-ff-wave {
+    0%, 100% {
+      opacity: 0.4;
     }
-    55% {
-      transform: scale(1.13);
+    45% {
+      opacity: 1;
+    }
+  }
+  .cinema-down-nudge {
+    animation: cinema-down-nudge 1.4s ease-in-out infinite;
+  }
+  @keyframes cinema-down-nudge {
+    0%, 100% {
+      opacity: 0.45;
+      transform: translateY(-1px);
+    }
+    50% {
+      opacity: 0.9;
+      transform: translateY(1.5px);
+    }
+  }
+  .cinema-lock-icon-pop {
+    animation: cinema-lock-icon-pop 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  @keyframes cinema-lock-icon-pop {
+    0% {
+      transform: scale(0.72) rotate(-10deg);
+    }
+    60% {
+      transform: scale(1.16) rotate(3deg);
     }
     100% {
-      transform: scale(1.08);
+      transform: scale(1) rotate(0deg);
     }
   }
   .cinema-locked-speed-pill {
-    animation: cinema-lock-confirm 340ms cubic-bezier(0.22, 1.35, 0.36, 1) both;
-    -webkit-tap-highlight-color: transparent;
+    animation: cinema-lock-settle 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
-  @keyframes cinema-lock-confirm {
-    0% {
+  @keyframes cinema-lock-settle {
+    from {
       opacity: 0;
-      transform: translateY(10px) scale(0.84);
+      transform: translateY(10px) scale(0.94);
     }
-    60% {
-      opacity: 1;
-      transform: translateY(-1px) scale(1.04);
-    }
-    100% {
+    to {
       opacity: 1;
       transform: translateY(0) scale(1);
-    }
-  }
-  .cinema-lock-ring {
-    border: 1.5px solid rgba(255, 77, 87, 0.72);
-    animation: cinema-lock-ring 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  }
-  @keyframes cinema-lock-ring {
-    0% {
-      opacity: 0.85;
-      transform: scale(0.95);
-    }
-    100% {
-      opacity: 0;
-      transform: scale(1.38);
     }
   }
 

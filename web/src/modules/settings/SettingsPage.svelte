@@ -88,7 +88,7 @@
 
   let loading = $state(true);
   let banner = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
-  let appVersion = $state('v1.3.0');
+  let appVersion = $state('v1.3.1');
 
   // 界面语言、图案背景、自定义壁纸、图标主题与站点图标
   let uiDraft = $state<UiConfig>({ ...DEFAULT_UI });
@@ -1140,7 +1140,7 @@
     try {
       const [res, health] = await Promise.all([
         api<any>('/settings'),
-        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.3.0' })),
+        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.3.1' })),
       ]);
       if (health.version) appVersion = health.version;
       appStore.settingsCache = res;
