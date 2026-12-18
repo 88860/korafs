@@ -649,6 +649,22 @@ img[data-thumb-state] {
 img[data-thumb-state="loaded"] {
   opacity: 1;
 }
+.k-video-play-badge {
+  opacity: 0;
+  transform: scale(0.88);
+  transition:
+    opacity 0.18s var(--ease-standard),
+    transform 0.18s var(--ease-standard),
+    background-color 0.15s var(--ease-standard),
+    color 0.15s var(--ease-standard);
+}
+img[data-thumb-state="loaded"] + .k-video-play-badge {
+  opacity: 1;
+  transform: scale(1);
+}
+.group:hover img[data-thumb-state="loaded"] + .k-video-play-badge {
+  transform: scale(1.06);
+}
 .k-cv-dl-card {
   contain: layout style;
   content-visibility: auto;
