@@ -4,7 +4,7 @@
   import { appStore, getEffectiveSiteIcon } from './shared/stores/app.svelte';
   import { uploadStore } from './shared/stores/uploads.svelte';
   import { backdropClose } from './shared/actions/backdrop';
-  import { abortPendingThumbs, resumePendingThumbs } from './shared/actions/thumb';
+  import { abortPendingThumbs, resumePendingThumbs, setThumbVisibilityGuard } from './shared/actions/thumb';
   import TaskCenter from './shared/components/TaskCenter.svelte';
   import ImageViewer from './shared/components/ImageViewer.svelte';
   import ActivitySpinner from './shared/components/ActivitySpinner.svelte';
@@ -115,7 +115,6 @@
 
   function onPopState() {
     if (!appStore.user) return;
-    suppressDepthPush = true;
     // 严格逐级弹出：欢迎弹窗 -> 图片预览 -> 文档预览 -> 当前页面内部弹窗/播放器/各级目录 -> 返回主界面
     if (appStore.taskSheetOpen) {
       appStore.taskSheetOpen = false;
@@ -140,6 +139,7 @@
       return;
     }
     if (appStore.activeTab !== 'files') {
+      suppressDepthPush = true;
       appStore.activeTab = 'files';
       return;
     }
@@ -180,6 +180,13 @@
   }
 
   onMount(async () => {
+    setThumbVisibilityGuard(
+      () =>
+        appStore.activeTab === 'files' &&
+        !appStore.mediaPlaying &&
+        !appStore.activeImage &&
+        !appStore.activeDocument
+    );
     setUnauthorizedHandler(() => {
       docParams = null;
       appStore.resetSession();

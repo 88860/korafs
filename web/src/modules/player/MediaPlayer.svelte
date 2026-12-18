@@ -161,15 +161,17 @@
 
   // 字幕系统状态
   let subEnabled = $state(true);
+  let userDisabledSub = $state(false);
   let subScale = $state(1.0);
   let subOffsetSec = $state(0);
   let activeCueLines = $state<string[]>([]);
-  let activeSubSource = $state<
+  type SubSource =
     | { kind: 'none' }
     | { kind: 'embedded'; index: number; label: string }
     | { kind: 'external'; path: string; label: string }
-    | { kind: 'vtt_text'; rawVtt: string; label: string }
-  >({ kind: 'none' });
+    | { kind: 'vtt_text'; rawVtt: string; label: string };
+  let activeSubSource = $state<SubSource>({ kind: 'none' });
+  let lastSubSource = $state<SubSource>({ kind: 'none' });
   let onlineLang = $state<'zh-cn' | 'zh-tw' | 'en' | 'ja' | 'ko' | 'all'>('zh-cn');
   let onlineQuery = $state('');
   let onlineSearching = $state(false);
@@ -514,11 +516,12 @@
   }
 
   function formatVttTime(sec: number): string {
-    const s = Math.max(0, sec);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = s % 60;
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${r.toFixed(3).padStart(6, '0')}`;
+    const totalMs = Math.round(Math.max(0, sec) * 1000);
+    const h = Math.floor(totalMs / 3_600_000);
+    const m = Math.floor((totalMs % 3_600_000) / 60_000);
+    const s = Math.floor((totalMs % 60_000) / 1000);
+    const ms = totalMs % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
   }
 
   function shiftVttText(vtt: string, shiftSec: number): string {
@@ -582,6 +585,8 @@
       const endRaw = parts[endIdx];
       const textRaw = parts[textIdx] || '';
       if (!startRaw || !endRaw) continue;
+      // 跳过 ASS 矢量绘图指令行（\p1 等），避免把坐标数字当作台词渲染到画面
+      if (/\{[^}]*\\p[1-9]\d*/.test(textRaw)) continue;
       const text = textRaw
         .replace(/\{[^}]*\}/g, '')
         .replace(/\\[Nn]/g, '\n')
@@ -599,7 +604,10 @@
     if (/^\[Script Info\]/im.test(clean) || /^Dialogue\s*:/im.test(clean)) {
       return assToVtt(clean);
     }
-    const body = clean.replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+    const body = clean.replace(
+      /(\d{1,2}):(\d{2}:\d{2}),(\d{3})/g,
+      (_m, h: string, rest: string, ms: string) => `${h.padStart(2, '0')}:${rest}.${ms}`
+    );
     return `WEBVTT\n\n${body}`;
   }
 
@@ -749,7 +757,7 @@
     const textTrack = track.track;
     if (textTrack) {
       textTrack.mode = 'hidden';
-      textTrack.addEventListener('cuechange', () => {
+      const syncActiveCues = () => {
         if (!subEnabled) {
           activeCueLines = [];
           return;
@@ -767,7 +775,9 @@
           if (rawText) lines.push(rawText);
         }
         activeCueLines = lines;
-      });
+      };
+      textTrack.addEventListener('cuechange', syncActiveCues);
+      track.addEventListener('load', syncActiveCues, { once: true });
     }
   }
 
@@ -795,19 +805,27 @@
   }
 
   async function selectEmbeddedSub(t: TrackInfo) {
+    userDisabledSub = false;
     subEnabled = true;
     activeSubSource = { kind: 'embedded', index: t.index, label: `${t.language || appStore.t('player.embeddedTag')} (${t.codec})` };
+    lastSubSource = activeSubSource;
     await applyActiveSubtitle();
   }
 
   async function selectExternalSub(s: LocalSubFile) {
+    userDisabledSub = false;
     subEnabled = true;
     activeSubSource = { kind: 'external', path: s.path, label: s.name };
+    lastSubSource = activeSubSource;
     await applyActiveSubtitle();
   }
 
   async function disableSub() {
+    userDisabledSub = true;
     subEnabled = false;
+    if (activeSubSource.kind !== 'none') {
+      lastSubSource = activeSubSource;
+    }
     activeSubSource = { kind: 'none' };
     await applyActiveSubtitle();
   }
@@ -818,8 +836,10 @@
     (e.currentTarget as HTMLInputElement).value = '';
     const text = await file.text();
     const vtt = srtToVtt(text);
+    userDisabledSub = false;
     subEnabled = true;
     activeSubSource = { kind: 'vtt_text', rawVtt: vtt, label: file.name };
+    lastSubSource = activeSubSource;
     await applyActiveSubtitle();
     closeMenus();
     showToast(appStore.t('player.localSubLoaded', { name: file.name }));
@@ -886,15 +906,19 @@
           shift: 0,
         }),
       });
+      userDisabledSub = false;
       subEnabled = true;
-      activeSubSource = { kind: 'vtt_text', rawVtt: res.vtt_content, label: item.title };
-      await applyActiveSubtitle();
       if (res.saved_path) {
         const fname = res.saved_path.split('/').pop() || res.saved_path;
         if (!externalSubs.some((e) => e.path === res.saved_path)) {
           externalSubs = [...externalSubs, { name: fname, path: res.saved_path, format: res.format }];
         }
+        activeSubSource = { kind: 'external', path: res.saved_path, label: fname };
+      } else {
+        activeSubSource = { kind: 'vtt_text', rawVtt: res.vtt_content, label: item.title };
       }
+      lastSubSource = activeSubSource;
+      await applyActiveSubtitle();
       showToast(appStore.t('player.subSwitched', { title: item.title }));
       subMenu = 'root';
     } catch (err: unknown) {
@@ -1071,6 +1095,16 @@
     const nextMediaKey = `${mount}\0${path}`;
     if (nextMediaKey !== activeMediaKey) {
       activeMediaKey = nextMediaKey;
+      for (const u of previewThumbCache.values()) {
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+      previewThumbCache.clear();
+      previewThumbUrl = null;
+      previewLastBucket = -1;
+      for (const u of blobUrls) {
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+      blobUrls = [];
       directPlayUnsupported = false;
       skipFastDirectPlay = false;
       fallbackDisableHevc = false;
@@ -1078,7 +1112,15 @@
       forceTranscode = false;
       selectedAudio = null;
       activeSubSource = { kind: 'none' };
+      lastSubSource = { kind: 'none' };
+      userDisabledSub = false;
       subEnabled = false;
+      subOffsetSec = 0;
+      knownDurationSec = 0;
+      onlineResults = [];
+      onlineQuery = '';
+      onlineError = '';
+      matchedMeta = null;
       probedContainer = '';
     }
     abortPendingThumbs();
@@ -1137,7 +1179,7 @@
         hwPipeline = probe.hw_pipeline || 'remux';
         embeddedTitle = probe.info?.title || '';
 
-        if (activeSubSource.kind === 'none') {
+        if (!userDisabledSub && activeSubSource.kind === 'none') {
           const bestExt = [...externalSubs].sort((a, b) => subCnPriority(b.name) - subCnPriority(a.name))[0];
           const bestEmb = [...subtitleTracks].sort(
             (a, b) => subCnPriority(`${b.language} ${b.title}`) - subCnPriority(`${a.language} ${a.title}`)
@@ -1147,9 +1189,11 @@
           if (bestExt && extScore >= embScore) {
             subEnabled = true;
             activeSubSource = { kind: 'external', path: bestExt.path, label: bestExt.name };
+            lastSubSource = activeSubSource;
           } else if (bestEmb) {
             subEnabled = true;
             activeSubSource = { kind: 'embedded', index: bestEmb.index, label: `${bestEmb.language || appStore.t('player.embeddedTag')} (${bestEmb.codec})` };
+            lastSubSource = activeSubSource;
           }
         }
       };
@@ -1458,7 +1502,8 @@
 
   function onVideoError() {
     if (isDestroyed || !videoEl) return;
-    if (!forceTranscode && !usingHls) {
+    // 兼容直播与 Safari 原生 HLS Remux 失败：只要尚未使用 hls.js 且未切至强制转码，即自动降级转码续播
+    if (!forceTranscode && (!usingHls || !hls)) {
       directPlayUnsupported = true;
       skipFastDirectPlay = true;
       fallbackDisableHevc = true;
@@ -1558,6 +1603,9 @@
     e.stopPropagation();
     const { sec } = calcBarSecFromClientX(e.clientX);
     isDraggingBar = false;
+    if (e.pointerType !== 'mouse') {
+      isHoveringBar = false;
+    }
     try { progressBarEl?.releasePointerCapture?.(e.pointerId); } catch {}
     seekAbsoluteSec(sec);
     revealControls(true);
@@ -1913,7 +1961,17 @@
       toggleMute();
     } else if (e.key === 'c' || e.key === 'C') {
       e.preventDefault();
-      subEnabled = !subEnabled;
+      if (subEnabled && activeSubSource.kind !== 'none') {
+        userDisabledSub = true;
+        subEnabled = false;
+        lastSubSource = activeSubSource;
+      } else {
+        userDisabledSub = false;
+        if (activeSubSource.kind === 'none' && lastSubSource.kind !== 'none') {
+          activeSubSource = lastSubSource;
+        }
+        subEnabled = activeSubSource.kind !== 'none';
+      }
       void applyActiveSubtitle();
       showToast(subEnabled ? appStore.t('player.subOnNotice') : appStore.t('player.subOffNotice'));
     } else if (e.key === 'ArrowUp') {
@@ -2330,8 +2388,12 @@
                   <button
                     type="button"
                     onclick={() => {
-                      if (selectedAudio === t.index) return;
-                      selectedAudio = t.index;
+                      if (isCur) return;
+                      selectedAudio = idx === 0 ? null : t.index;
+                      if (idx === 0) {
+                        directPlayUnsupported = false;
+                        skipFastDirectPlay = false;
+                      }
                       closeMenus();
                       void initPlayback(getCurrentAbsSec());
                     }}
@@ -2355,6 +2417,20 @@
                 <span>{appStore.t('player.offShort')}</span>
                 {#if !subEnabled || activeSubSource.kind === 'none'}<span>✓</span>{/if}
               </button>
+              {#if activeSubSource.kind === 'vtt_text'}
+                <button
+                  type="button"
+                  onclick={() => {
+                    userDisabledSub = false;
+                    subEnabled = true;
+                    void applyActiveSubtitle();
+                  }}
+                  class="flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-left transition hover:bg-white/10 {subEnabled ? 'font-semibold text-white' : 'text-white/75'}"
+                >
+                  <span class="truncate">{activeSubSource.label}</span>
+                  {#if subEnabled}<span class="shrink-0">✓</span>{/if}
+                </button>
+              {/if}
               {#each externalSubs as s}
                 {@const isCur = subEnabled && activeSubSource.kind === 'external' && activeSubSource.path === s.path}
                 <button

@@ -85,26 +85,28 @@ pub fn verify_cue_language(content: &str, target_lang: &str) -> bool {
     }
 }
 
-/// 实时重写 SRT / WebVTT 时间戳偏移（秒，可正可负）
+/// 实时重写 SRT / WebVTT 时间戳偏移（秒，可正可负，兼容 HH:MM:SS.mmm 与短格式 MM:SS.mmm）
 pub fn shift_vtt_or_srt(content: &str, shift_sec: f64) -> String {
     static SHIFT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = SHIFT_RE.get_or_init(|| Regex::new(r"(\d{2}):(\d{2}):(\d{2})([.,])(\d{3})").unwrap());
+    let re = SHIFT_RE.get_or_init(|| Regex::new(r"(?:(\d{1,2}):)?(\d{2}):(\d{2})([.,])(\d{3})").unwrap());
     let shift_ms = (shift_sec * 1000.0).round() as i64;
     re.replace_all(content, |caps: &regex::Captures| {
-        let h: i64 = caps[1].parse().unwrap_or(0);
+        let had_hour = caps.get(1).is_some();
+        let h: i64 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
         let m: i64 = caps[2].parse().unwrap_or(0);
         let s: i64 = caps[3].parse().unwrap_or(0);
         let sep = &caps[4];
         let ms: i64 = caps[5].parse().unwrap_or(0);
         let total = (h * 3_600_000 + m * 60_000 + s * 1000 + ms + shift_ms).max(0);
-        format!(
-            "{:02}:{:02}:{:02}{}{:03}",
-            total / 3_600_000,
-            (total % 3_600_000) / 60_000,
-            (total % 60_000) / 1000,
-            sep,
-            total % 1000
-        )
+        let nh = total / 3_600_000;
+        let nm = (total % 3_600_000) / 60_000;
+        let ns = (total % 60_000) / 1000;
+        let nms = total % 1000;
+        if had_hour || nh > 0 {
+            format!("{nh:02}:{nm:02}:{ns:02}{sep}{nms:03}")
+        } else {
+            format!("{nm:02}:{ns:02}{sep}{nms:03}")
+        }
     })
     .into_owned()
 }
@@ -115,7 +117,7 @@ pub fn srt_to_vtt(content: &str) -> String {
         return normalized;
     }
     static VTT_TS_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let ts_re = VTT_TS_RE.get_or_init(|| Regex::new(r"(\d{2}:\d{2}:\d{2}),(\d{3})").unwrap());
+    let ts_re = VTT_TS_RE.get_or_init(|| Regex::new(r"(\d{1,2}:\d{2}:\d{2}),(\d{3})").unwrap());
     let body = ts_re.replace_all(&normalized, "$1.$2");
     format!("WEBVTT\n\n{body}")
 }

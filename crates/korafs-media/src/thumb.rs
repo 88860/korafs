@@ -21,7 +21,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-pub const DEFAULT_BACKFILL_WIDTH: u32 = 320;
+pub const DEFAULT_BACKFILL_WIDTH: u32 = 360;
+
+/// 将宽度量化到固定档位（HTTP 与后台预热共用同一档位集合，保证预热 100% 命中缓存且防任意 w 缓存放大）
+pub fn quantize_thumb_width(w: u32) -> u32 {
+    match w.clamp(120, 1280) {
+        w if w <= 240 => 240,
+        w if w <= 360 => 360,
+        w if w <= 512 => 512,
+        w if w <= 768 => 768,
+        _ => 1024,
+    }
+}
 
 const SETTLE_DELAY_SECS: u64 = 5;
 const RECENT_MTIME_GUARD_SECS: u64 = 10;
@@ -564,13 +575,7 @@ pub async fn get_thumbnail(
             .unwrap());
     }
     // 将宽度量化到固定档位，防止恶意传入任意 w (120..1280) 造成 1000x 缓存与 CPU 放大
-    let width = match q.w.clamp(120, 1280) {
-        w if w <= 240 => 240,
-        w if w <= 360 => 360,
-        w if w <= 512 => 512,
-        w if w <= 768 => 768,
-        _ => 1024,
-    };
+    let width = quantize_thumb_width(q.w);
 
     // SVG 等矢量图直接透传原图，无需经过 ffmpeg（强制 CSP sandbox + nosniff 阻断同源脚本执行）
     if let Some("image/svg+xml") = direct_image_mime(&full)
@@ -960,7 +965,8 @@ pub fn spawn_background_backfill(core: CoreState, thumbs: Arc<ThumbManager>, hls
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
 
-        let mount_roots: Vec<PathBuf> = core.mounts.list_mounts().into_iter().map(|m| m.path).collect();
+        let mut watched_roots: Vec<PathBuf> = core.mounts.list_mounts().into_iter().map(|m| m.path).collect();
+        watched_roots.sort();
         let excluded_paths = vec![
             core.config.media.thumbs_dir.clone(),
             core.config.media.hls_tmp_dir.clone(),
@@ -970,7 +976,8 @@ pub fn spawn_background_backfill(core: CoreState, thumbs: Arc<ThumbManager>, hls
         let fs_notify: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |dir: &Path| {
             core_notify.emit_fs_change(dir);
         });
-        let mut handle = watcher::start_mount_watcher(mount_roots, excluded_paths, Some(fs_notify));
+        let mut handle = watcher::start_mount_watcher(watched_roots.clone(), excluded_paths.clone(), Some(fs_notify.clone()));
+        let mut fs_ev_rx = core.fs_events.subscribe();
         let (dl_done_tx, mut dl_done_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
         if let Ok(mut g) = thumbs.completed_notify_tx.lock() {
             *g = Some(dl_done_tx);
@@ -1021,6 +1028,21 @@ pub fn spawn_background_backfill(core: CoreState, thumbs: Arc<ThumbManager>, hls
             };
 
             tokio::select! {
+                _ = core.shutdown_token.cancelled() => {
+                    break;
+                }
+                ev = fs_ev_rx.recv() => {
+                    if matches!(ev, Ok(ref s) if s == "*") || matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                        let mut cur_roots: Vec<PathBuf> = core.mounts.list_mounts().into_iter().map(|m| m.path).collect();
+                        cur_roots.sort();
+                        if cur_roots != watched_roots {
+                            watched_roots = cur_roots.clone();
+                            handle = watcher::start_mount_watcher(cur_roots, excluded_paths.clone(), Some(fs_notify.clone()));
+                            watcher_closed = false;
+                            tracing::info!("Rebound thumbnail inotify watcher to updated mount roots");
+                        }
+                    }
+                }
                 Some(done_path) = dl_done_rx.recv() => {
                     // 下载器任务完成后立即补充该文件或目录内全部媒体缩略图
                     if done_path.is_dir() {

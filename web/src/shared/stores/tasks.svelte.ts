@@ -153,6 +153,23 @@ class TaskManager {
       }
     }
   }
+
+  reset() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    for (const t of this.autoCloseTimers.values()) {
+      clearTimeout(t);
+    }
+    this.autoCloseTimers.clear();
+    this.finishedSeenAt.clear();
+    this.activeSessionIds.clear();
+    this.lastRunningIds.clear();
+    this.jobs = [];
+    this.cancellingIds = new Set();
+  }
 }
 
 export const taskStore = new TaskManager();
+appStore.registerSessionReset(() => taskStore.reset());

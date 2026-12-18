@@ -46,6 +46,9 @@
   let subPanelSwitched = $state(false);
   $effect(() => {
     const nextKind = activeSubPanel?.kind ?? null;
+    if (!prevSubPanelKind && nextKind) {
+      appStore.pushNavLayer(`settings:${nextKind}`);
+    }
     subPanelSwitched = Boolean(prevSubPanelKind && nextKind && prevSubPanelKind !== nextKind);
     prevSubPanelKind = nextKind;
   });
@@ -85,7 +88,7 @@
 
   let loading = $state(true);
   let banner = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
-  let appVersion = $state('v1.1.1');
+  let appVersion = $state('v1.1.2');
 
   // 界面语言、图案背景、自定义壁纸、图标主题与站点图标
   let uiDraft = $state<UiConfig>({ ...DEFAULT_UI });
@@ -176,6 +179,7 @@
   } | null>(null);
 
   async function openHostDirPicker(initialPath: string, onPick: (picked: string) => void) {
+    appStore.pushNavLayer('host-dir-picker');
     hostDirPicker = { current: initialPath || rootDir || '/', parent: '', dirs: [], loading: true, onPick };
     await browseHostDir(initialPath || rootDir || '');
   }
@@ -521,6 +525,7 @@
         body: JSON.stringify({ ui: uiDraft }),
       });
       appStore.applyUi(uiDraft, { saveCache: true });
+      appStore.settingsCache = null;
       savedUi = { ...uiDraft };
       savedUiJson = JSON.stringify(uiDraft);
       showBanner(appStore.t('settings.uiSaved'));
@@ -931,14 +936,35 @@
     selectedShareTokens = next;
   }
 
+  const visibleShares = $derived.by(() => {
+    const q = shareSearchQuery.trim().toLowerCase();
+    return q
+      ? myShares.filter(
+          (s) =>
+            (s.filename || s.name || s.rel_path || s.path || '').toLowerCase().includes(q) ||
+            (s.created_by_username || '').toLowerCase().includes(q)
+        )
+      : myShares;
+  });
+
+  const visibleSelectedShareTokens = $derived(
+    visibleShares.filter((s) => selectedShareTokens.has(s.token)).map((s) => s.token)
+  );
+
   function toggleSelectAllShares() {
-    const allTokens = myShares.map((s) => s.token);
-    const allChecked = allTokens.length > 0 && allTokens.every((t) => selectedShareTokens.has(t));
-    selectedShareTokens = allChecked ? new Set() : new Set(allTokens);
+    const visTokens = visibleShares.map((s) => s.token);
+    const allChecked = visTokens.length > 0 && visTokens.every((t) => selectedShareTokens.has(t));
+    const next = new Set(selectedShareTokens);
+    if (allChecked) {
+      for (const t of visTokens) next.delete(t);
+    } else {
+      for (const t of visTokens) next.add(t);
+    }
+    selectedShareTokens = next;
   }
 
   async function batchCancelShares() {
-    const tokens = myShares.filter((s) => selectedShareTokens.has(s.token)).map((s) => s.token);
+    const tokens = visibleSelectedShareTokens;
     if (tokens.length === 0 || batchCancellingShares) return;
     batchCancellingShares = true;
     try {
@@ -948,7 +974,9 @@
       });
       const removed = new Set(tokens);
       myShares = myShares.filter((x) => !removed.has(x.token));
-      selectedShareTokens = new Set();
+      const nextSel = new Set(selectedShareTokens);
+      for (const t of tokens) nextSel.delete(t);
+      selectedShareTokens = nextSel;
       showBanner(appStore.t('share.cancelledBatch', { n: tokens.length }));
     } catch (err: unknown) {
       showBanner(appStore.err(err), 'err');
@@ -1109,7 +1137,7 @@
     try {
       const [res, health] = await Promise.all([
         api<any>('/settings'),
-        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.1.1' })),
+        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.1.2' })),
       ]);
       if (health.version) appVersion = health.version;
       appStore.settingsCache = res;
@@ -1138,6 +1166,7 @@
       });
       appStore.currentMount = 'root';
       appStore.currentPath = '';
+      appStore.settingsCache = null;
       appStore.invalidateDirCache();
       clearAllThumbCache();
       savedRootDir = rootDir.trim();
@@ -1228,12 +1257,12 @@
     await Promise.allSettled(tasks);
   }
 
-  const dlNameMap: Record<string, string> = {
+  const dlNameMap = $derived<Record<string, string>>({
     qb: 'qBittorrent',
     aria2: 'aria2',
     transmission: 'Transmission',
     xunlei: appStore.t('dl.engineXunlei'),
-  };
+  });
 
   async function loadXunleiAuthStatus(autoCloseOnLogin = false) {
     if (!isAdmin || loadingXunleiAuth) return;
@@ -1438,6 +1467,8 @@
       const map: Record<string, DownloaderRuntimeStatus> = {};
       for (const st of res.statuses || []) map[st.engine] = st;
       dlStatuses = map;
+      appStore.dlStatusesCache = map;
+      appStore.settingsCache = null;
       dlInstallStage = { ...dlInstallStage, [engine]: 'idle' };
       if (engine === 'qb') { qbEnabled = false; qbUrl = ''; qbUsername = ''; qbPassword = ''; qbHasPassword = false; }
       else if (engine === 'aria2') { aria2Enabled = false; aria2RpcUrl = ''; aria2Secret = ''; aria2HasSecret = false; }
@@ -1591,6 +1622,7 @@
       }
       dlStatuses = map;
       appStore.dlStatusesCache = map;
+      appStore.settingsCache = null;
 
       // 严格以后端实际状态回写勾选框：安装或启动失败的下载器自动取消勾选
       if (map.qb) qbEnabled = Boolean(map.qb.enabled);
@@ -1949,7 +1981,7 @@
   let dlPollInFlight = false;
 
   async function pollDownloaderStatusesSilent() {
-    if (!isAdmin || loading || dlPollInFlight || typeof document === 'undefined' || document.hidden || appStore.activeTab !== 'settings') return;
+    if (!isAdmin || loading || dlPollInFlight || savingDl || Boolean(updatingDlEngine) || Boolean(uninstallingDlEngine) || typeof document === 'undefined' || document.hidden || appStore.activeTab !== 'settings') return;
     dlPollInFlight = true;
     try {
       await loadDownloaderStatuses();
@@ -2971,13 +3003,6 @@
           </div>
 
         {:else if activeSubPanel.kind === 'shares_manage'}
-          {@const q = shareSearchQuery.trim().toLowerCase()}
-          {@const visibleShares = q
-            ? myShares.filter((s) =>
-                (s.filename || s.name || s.rel_path || s.path || '').toLowerCase().includes(q)
-                || (s.created_by_username || '').toLowerCase().includes(q)
-              )
-            : myShares}
           <div class="space-y-3">
             <div class="flex flex-wrap items-center gap-2">
               {#if myShares.length > 0}
@@ -2992,20 +3017,20 @@
                 </div>
               {/if}
               <div class="flex flex-wrap items-center gap-1.5 {myShares.length === 0 ? 'ml-auto' : ''}">
-                {#if myShares.length > 0}
-                  {@const allSharesChecked = myShares.length > 0 && myShares.every((x) => selectedShareTokens.has(x.token))}
+                {#if visibleShares.length > 0}
+                  {@const allSharesChecked = visibleShares.length > 0 && visibleShares.every((x) => selectedShareTokens.has(x.token))}
                   <button
                     type="button"
                     onclick={toggleSelectAllShares}
                     class="k-pill k-tap h-8 rounded-full bg-black/[0.05] px-3 text-xs hover:bg-black/[0.08] dark:bg-white/[0.08]"
                   >{allSharesChecked ? appStore.t('share.deselectAll') : appStore.t('share.selectAll')}</button>
-                  {#if selectedShareTokens.size > 0}
+                  {#if visibleSelectedShareTokens.length > 0}
                     <button
                       type="button"
                       disabled={batchCancellingShares}
                       onclick={batchCancelShares}
                       class="k-pill k-tap h-8 rounded-full bg-red-600 px-3 text-xs font-medium text-white shadow hover:bg-red-500 disabled:opacity-50"
-                    >{appStore.t('share.cancelSelected', { n: selectedShareTokens.size })}</button>
+                    >{appStore.t('share.cancelSelected', { n: visibleSelectedShareTokens.length })}</button>
                   {/if}
                 {/if}
                 <button
@@ -3439,7 +3464,10 @@
             <span class="opacity-65">{appStore.lang === 'en' ? 'Choose a login layout and preview live' : appStore.lang === 'zh-tw' ? '選擇登入頁版面，可隨時全螢幕即時預覽' : '选择登录页布局，可随时全屏实时预览'}</span>
             <button
               type="button"
-              onclick={() => (loginPreviewOpen = true)}
+              onclick={() => {
+                appStore.pushNavLayer('login-preview');
+                loginPreviewOpen = true;
+              }}
               class="k-pill k-tap h-7.5 gap-1.5 rounded-full bg-[var(--accent-15)] px-3 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-25)]"
             >
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>

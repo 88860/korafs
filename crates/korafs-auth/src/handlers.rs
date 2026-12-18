@@ -105,15 +105,7 @@ pub async fn login(
 }
 
 fn record_login_failure(core: &CoreState, ip: &str, now: i64) {
-    if core.login_limiter.len() > 2048 {
-        core.login_limiter.retain(|_, (_, since)| now - *since < 300);
-    }
-    let mut entry = core.login_limiter.entry(ip.to_string()).or_insert((0, now));
-    if now - entry.1 >= 300 {
-        *entry = (1, now);
-    } else {
-        entry.0 = entry.0.saturating_add(1);
-    }
+    let _ = korafs_core::context::record_bounded_rate_limit(&core.login_limiter, ip, now, 300, 16_384);
 }
 
 pub async fn logout(
@@ -504,7 +496,15 @@ pub async fn admin_update_user(
             .execute(&core.db)
             .await;
     } else if revoked_hidden {
-        // 撤销隐藏访问权时，同步清理该账号已创建的隐藏路径分享与直链票据
+        // 撤销隐藏访问权时，同步清理该账号已创建的隐藏路径分享（含 ::multi:: 多文件分享）与直链票据
+        let rel_contains_hidden = |rp: &str| -> bool {
+            if let Some(json_part) = rp.strip_prefix("::multi::")
+                && let Ok(paths) = serde_json::from_str::<Vec<String>>(json_part)
+            {
+                return paths.iter().any(|p| korafs_core::sandbox::has_hidden_segment(p));
+            }
+            korafs_core::sandbox::has_hidden_segment(rp)
+        };
         if let Ok(share_rows) = sqlx::query("SELECT token, rel_path FROM shares WHERE created_by = ?1")
             .bind(target_id)
             .fetch_all(&core.db)
@@ -513,7 +513,7 @@ pub async fn admin_update_user(
             for r in share_rows {
                 let tok: String = r.get("token");
                 let rp: String = r.get("rel_path");
-                if korafs_core::sandbox::has_hidden_segment(&rp) {
+                if rel_contains_hidden(&rp) {
                     let _ = sqlx::query("DELETE FROM shares WHERE token = ?1").bind(&tok).execute(&core.db).await;
                 }
             }
@@ -526,7 +526,7 @@ pub async fn admin_update_user(
             for r in ticket_rows {
                 let tk: String = r.get("ticket");
                 let rp: String = r.get("rel_path");
-                if korafs_core::sandbox::has_hidden_segment(&rp) {
+                if rel_contains_hidden(&rp) {
                     let _ = sqlx::query("DELETE FROM direct_tickets WHERE ticket = ?1").bind(&tk).execute(&core.db).await;
                 }
             }

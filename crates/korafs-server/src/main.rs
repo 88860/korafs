@@ -217,7 +217,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    janitor::spawn_janitor(app_state.core.clone(), app_state.downloaders.clone());
+    janitor::spawn_janitor(
+        app_state.core.clone(),
+        app_state.downloaders.clone(),
+        app_state.hls.clone(),
+    );
     tokio::spawn(async {
         let _ = korafs_downloader::trackers::fetch_latest_trackers().await;
     });
@@ -267,6 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let hub_boot = app_state.downloaders.clone();
             tokio::spawn(async move {
                 let mut mutable_cfg = dl_cfg;
+                let prev_a2_secret = mutable_cfg.aria2.secret.clone();
                 let res = korafs_downloader::provision::auto_provision_enabled(
                     &mut mutable_cfg,
                     &boot_root,
@@ -284,6 +289,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     let mut live = core_boot.live_config.write().await;
                     live.downloaders = mutable_cfg.clone();
+                    if mutable_cfg.aria2.secret != prev_a2_secret
+                        && !mutable_cfg.aria2.secret.trim().is_empty()
+                        && let Err(e) = live.save(&core_boot.config_path)
+                    {
+                        tracing::warn!("Failed to persist generated aria2 secret to config.yaml: {}", e);
+                    }
                 }
                 hub_boot.reload(&mutable_cfg);
             });
@@ -352,6 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            app_state.core.shutdown_token.cancel();
             let a2_cfg = app_state
                 .core
                 .live_config

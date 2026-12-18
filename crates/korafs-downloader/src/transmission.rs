@@ -634,7 +634,7 @@ impl TransmissionClient {
         }
         struct TrInspectGuard {
             engine: TransmissionClient,
-            hash: String,
+            hash: Option<String>,
             stage_dir: Option<std::path::PathBuf>,
             armed: bool,
         }
@@ -647,11 +647,13 @@ impl TransmissionClient {
                 let hash = self.hash.clone();
                 let stage_dir = self.stage_dir.clone();
                 tokio::spawn(async move {
-                    let _ = engine
-                        .rpc("torrent-remove", json!({ "ids": [&hash], "delete-local-data": true }))
-                        .await;
-                    if let Ok(mut map) = engine.inspected_stage_dirs.lock() {
-                        map.remove(&hash);
+                    if let Some(ref h) = hash {
+                        let _ = engine
+                            .rpc("torrent-remove", json!({ "ids": [h], "delete-local-data": true }))
+                            .await;
+                        if let Ok(mut map) = engine.inspected_stage_dirs.lock() {
+                            map.remove(h);
+                        }
                     }
                     if let Some(sd) = stage_dir {
                         crate::hub::cleanup_meta_stage_dir(&sd);
@@ -660,6 +662,12 @@ impl TransmissionClient {
             }
         }
 
+        let mut guard = TrInspectGuard {
+            engine: self.clone(),
+            hash: None,
+            stage_dir: stage_dir.clone(),
+            armed: true,
+        };
         let res = self.rpc("torrent-add", Value::Object(args)).await?;
         let is_duplicate = res["torrent-duplicate"]["hashString"].as_str().is_some();
         let hash = res["torrent-added"]["hashString"]
@@ -667,18 +675,23 @@ impl TransmissionClient {
             .or_else(|| res["torrent-duplicate"]["hashString"].as_str())
             .ok_or_else(|| AppError::Internal("Transmission 未返回任务哈希".into()))?
             .to_string();
-        if let Some(ref sd) = stage_dir
-            && !is_duplicate
-            && let Ok(mut map) = self.inspected_stage_dirs.lock()
-        {
-            map.insert(hash.clone(), sd.clone());
+        if is_duplicate {
+            // 重复任务未占用新建的暂存目录：立即清理空闲暂存目录且不移除原有任务
+            guard.armed = false;
+            if let Some(ref sd) = stage_dir {
+                crate::hub::cleanup_meta_stage_dir(sd);
+            }
+        } else {
+            guard.hash = Some(hash.clone());
+            if let Some(ref sd) = stage_dir
+                && let Ok(mut map) = self.inspected_stage_dirs.lock()
+            {
+                if map.len() > 512 {
+                    map.clear();
+                }
+                map.insert(hash.clone(), sd.clone());
+            }
         }
-        let mut guard = TrInspectGuard {
-            engine: self.clone(),
-            hash: hash.clone(),
-            stage_dir: stage_dir.clone(),
-            armed: !is_duplicate,
-        };
         self.attach_trackers_if_enabled(json!(&hash)).await;
 
         for _ in 0..60 {
@@ -714,18 +727,6 @@ impl TransmissionClient {
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        if !is_duplicate {
-            guard.armed = false;
-            let _ = self
-                .rpc("torrent-remove", json!({ "ids": [&hash], "delete-local-data": true }))
-                .await;
-            if let Ok(mut map) = self.inspected_stage_dirs.lock() {
-                map.remove(&hash);
-            }
-            if let Some(ref sd) = stage_dir {
-                crate::hub::cleanup_meta_stage_dir(sd);
-            }
-        }
         Err(AppError::BadRequest("Transmission 解析磁力元数据超时".into()))
     }
 
@@ -746,36 +747,72 @@ impl TransmissionClient {
                 if d.is_empty() { None } else { Some(d) }
             });
         let stage_dir = dir.and_then(|d| crate::hub::make_meta_stage_dir(d, "tr"));
-        struct StageDirGuard {
+        struct TrTorrentGuard {
+            engine: TransmissionClient,
+            hash: Option<String>,
             dir: Option<std::path::PathBuf>,
+            armed: bool,
         }
-        impl Drop for StageDirGuard {
+        impl Drop for TrTorrentGuard {
             fn drop(&mut self) {
-                if let Some(ref sd) = self.dir {
-                    crate::hub::cleanup_meta_stage_dir(sd);
+                if !self.armed {
+                    return;
                 }
+                let engine = self.engine.clone();
+                let hash = self.hash.clone();
+                let dir = self.dir.clone();
+                tokio::spawn(async move {
+                    if let Some(ref h) = hash {
+                        let _ = engine
+                            .rpc("torrent-remove", json!({ "ids": [h], "delete-local-data": true }))
+                            .await;
+                        if let Ok(mut map) = engine.inspected_stage_dirs.lock() {
+                            map.remove(h);
+                        }
+                    }
+                    if let Some(ref sd) = dir {
+                        crate::hub::cleanup_meta_stage_dir(sd);
+                    }
+                });
             }
         }
-        let mut stage_guard = StageDirGuard { dir: stage_dir.clone() };
+        let mut guard = TrTorrentGuard {
+            engine: self.clone(),
+            hash: None,
+            dir: stage_dir.clone(),
+            armed: true,
+        };
         if let Some(ref sd) = stage_dir {
             args.insert("download-dir".into(), json!(sd.to_string_lossy()));
         } else if let Some(d) = dir {
             args.insert("download-dir".into(), json!(d));
         }
         let res = self.rpc("torrent-add", Value::Object(args)).await?;
+        let is_duplicate = res["torrent-duplicate"]["hashString"].as_str().is_some();
         let hash = res["torrent-added"]["hashString"]
             .as_str()
             .or_else(|| res["torrent-duplicate"]["hashString"].as_str())
             .ok_or_else(|| AppError::Internal("Transmission 未返回种子哈希".into()))?
             .to_string();
-        if let Some(sd) = stage_guard.dir.take()
-            && let Ok(mut map) = self.inspected_stage_dirs.lock()
-        {
-            map.insert(hash.clone(), sd);
+        if is_duplicate {
+            guard.armed = false;
+            if let Some(ref sd) = stage_dir {
+                crate::hub::cleanup_meta_stage_dir(sd);
+            }
+        } else {
+            guard.hash = Some(hash.clone());
+            if let Some(ref sd) = stage_dir
+                && let Ok(mut map) = self.inspected_stage_dirs.lock()
+            {
+                if map.len() > 512 {
+                    map.clear();
+                }
+                map.insert(hash.clone(), sd.clone());
+            }
         }
         self.attach_trackers_if_enabled(json!(&hash)).await;
 
-        let info = match self
+        let info = self
             .rpc(
                 "torrent-get",
                 json!({
@@ -783,14 +820,7 @@ impl TransmissionClient {
                     "fields": ["name", "files"]
                 }),
             )
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self.action_with_opts(&hash, "delete", true).await;
-                return Err(e);
-            }
-        };
+            .await?;
         let t = info["torrents"]
             .as_array()
             .and_then(|a| a.first())
@@ -811,6 +841,7 @@ impl TransmissionClient {
                 recommended: true,
             })
             .collect();
+        guard.armed = false;
         Ok((hash, title, crate::filter::classify_and_filter(raw)))
     }
 
@@ -912,13 +943,7 @@ impl TransmissionClient {
                 } else {
                     roots.push(dd_path.clone());
                 }
-                if let Some(name) = t["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-                {
-                    targets.push(dd_path.join(name));
-                }
+                // 仅按实际落盘 files[*].name 构建删除目标，禁止按展示名 name 误删其他同名文件/目录
                 if let Some(files) = t["files"].as_array() {
                     for f in files {
                         if let Some(fname) = f["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {

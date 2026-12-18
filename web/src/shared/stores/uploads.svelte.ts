@@ -5,6 +5,7 @@ type ConflictPolicy = 'ask' | 'overwrite' | 'rename' | 'skip';
 
 export interface UploadJob {
   id: string;
+  batchId: number;
   uploadId?: string;
   mount: string;
   targetPath: string;
@@ -274,7 +275,9 @@ class UploadManager {
   applyConflictToAll = $state(false);
   realSpeedBps = $state(0);
 
-  private batchPolicy: ConflictPolicy = 'ask';
+  private batchPolicies = new Map<number, ConflictPolicy>();
+  private nextBatchId = 1;
+  private activeBatchId = 1;
   private conflictResolver: ((policy: ConflictPolicy) => void) | null = null;
   private conflictQueue: Promise<void> = Promise.resolve();
   private aborters = new Map<string, AbortController>();
@@ -407,14 +410,19 @@ class UploadManager {
   async enqueue(mount: string, baseDir: string, rawItems: Array<{ file: File; relPath: string }>, resetPolicy = true) {
     if (!rawItems.length) return;
     this.initLifecycle();
-    if (resetPolicy && this.activeWorkers === 0) {
-      this.batchPolicy = 'ask';
-      this.resetSpeedMeter();
-      // 上一批全部结束后开启新上传，自动清空已完成的旧记录让新批次从 0/N 干净计数（保留未处理的失败项）
-      if (this.jobs.some((j) => j.status === 'done' || j.status === 'cancelled')) {
-        this.jobs = this.jobs.filter((j) => j.status !== 'done' && j.status !== 'cancelled');
+    if (resetPolicy) {
+      this.activeBatchId = this.nextBatchId++;
+      this.batchPolicies.delete(this.activeBatchId);
+      if (this.activeWorkers === 0) {
+        this.batchPolicies.clear();
+        this.resetSpeedMeter();
+        // 上一批全部结束后开启新上传，自动清空已完成的旧记录让新批次从 0/N 干净计数（保留未处理的失败项）
+        if (this.jobs.some((j) => j.status === 'done' || j.status === 'cancelled')) {
+          this.jobs = this.jobs.filter((j) => j.status !== 'done' && j.status !== 'cancelled');
+        }
       }
     }
+    const batchId = this.activeBatchId;
 
     const newJobs: UploadJob[] = [];
     const ts = Date.now();
@@ -426,6 +434,7 @@ class UploadManager {
       const id = `up_${ts}_${i}_${Math.random().toString(36).slice(2, 7)}`;
       newJobs.push({
         id,
+        batchId,
         mount,
         targetPath,
         name: cleanRel.split('/').pop() || item.file.name,
@@ -442,9 +451,14 @@ class UploadManager {
     }
   }
 
+  private getBatchPolicy(batchId: number): ConflictPolicy {
+    return this.batchPolicies.get(batchId) ?? 'ask';
+  }
+
   resolveConflict(policy: 'overwrite' | 'rename' | 'skip') {
-    if (this.applyConflictToAll) {
-      this.batchPolicy = policy;
+    const curJob = this.conflictJob;
+    if (this.applyConflictToAll && curJob) {
+      this.batchPolicies.set(curJob.batchId, policy);
     }
     const resolver = this.conflictResolver;
     this.conflictResolver = null;
@@ -453,7 +467,8 @@ class UploadManager {
   }
 
   private askConflict(job: UploadJob): Promise<ConflictPolicy> {
-    if (this.batchPolicy !== 'ask') return Promise.resolve(this.batchPolicy);
+    const existing = this.getBatchPolicy(job.batchId);
+    if (existing !== 'ask') return Promise.resolve(existing);
     let release!: () => void;
     const prev = this.conflictQueue;
     this.conflictQueue = new Promise<void>((r) => {
@@ -465,9 +480,10 @@ class UploadManager {
         release();
         return 'skip' as ConflictPolicy;
       }
-      if (this.batchPolicy !== 'ask') {
+      const batchPol = this.getBatchPolicy(job.batchId);
+      if (batchPol !== 'ask') {
         release();
-        return this.batchPolicy;
+        return batchPol;
       }
       job.status = 'conflict';
       this.conflictJob = job;
@@ -479,6 +495,32 @@ class UploadManager {
         };
       });
     });
+  }
+
+  reset() {
+    for (const ctrl of this.aborters.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    this.aborters.clear();
+    for (const j of this.jobs) {
+      j.status = 'cancelled';
+    }
+    const resolver = this.conflictResolver;
+    this.conflictResolver = null;
+    this.conflictJob = null;
+    if (resolver) resolver('skip');
+    this.batchPolicies.clear();
+    this.jobs = [];
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    if (this.speedDecayTimer) {
+      clearTimeout(this.speedDecayTimer);
+      this.speedDecayTimer = null;
+    }
+    this.confirmedSamples = [];
+    this.realSpeedBps = 0;
   }
 
   async cancelJob(id: string) {
@@ -584,7 +626,7 @@ class UploadManager {
 
     // 2. 大文件（> 8MB）：自适应 4/8/16MB 分片断点续传 + 并发分片 + 防断流看门狗
     const chunkSize = pickChunkSize(file.size);
-    let policy: ConflictPolicy = this.batchPolicy;
+    let policy: ConflictPolicy = this.getBatchPolicy(job.batchId);
 
     let initRes: {
       upload_id: string;
@@ -751,7 +793,7 @@ class UploadManager {
   private async runDirectUpload(job: UploadJob, file: File) {
     const ctrl = new AbortController();
     this.aborters.set(job.id, ctrl);
-    let policy: ConflictPolicy = this.batchPolicy;
+    let policy: ConflictPolicy = this.getBatchPolicy(job.batchId);
 
     try {
       let attempt = 0;
@@ -868,3 +910,4 @@ class UploadManager {
 }
 
 export const uploadStore = new UploadManager();
+appStore.registerSessionReset(() => uploadStore.reset());

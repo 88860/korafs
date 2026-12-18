@@ -519,30 +519,30 @@
             disabled={extracting}
             data-extract-conflict="overwrite"
             onclick={() => executeExtract('overwrite')}
-            class="k-pill k-tap flex h-9 w-full items-center justify-between rounded-xl bg-[var(--accent)] px-3.5 font-medium text-white shadow hover:brightness-110 disabled:opacity-50"
+            class="k-pill k-tap flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl bg-[var(--accent)] px-3.5 font-medium text-white shadow hover:brightness-110 disabled:opacity-50"
           >
-            <span>{appStore.t('archive.replaceFiles')}</span>
-            <span class="text-[11px] opacity-85">{appStore.t('archive.replaceDesc')}</span>
+            <span class="shrink-0">{appStore.t('archive.replaceFiles')}</span>
+            <span class="min-w-0 truncate text-[11px] opacity-85">{appStore.t('archive.replaceDesc')}</span>
           </button>
           <button
             type="button"
             disabled={extracting}
             data-extract-conflict="rename"
             onclick={() => executeExtract('rename')}
-            class="k-pill k-tap flex h-9 w-full items-center justify-between rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
+            class="k-pill k-tap flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
           >
-            <span>{appStore.t('archive.keepBoth')}</span>
-            <span class="text-[11px] opacity-60">{appStore.t('archive.keepBothDesc')}</span>
+            <span class="shrink-0">{appStore.t('archive.keepBoth')}</span>
+            <span class="min-w-0 truncate text-[11px] opacity-60">{appStore.t('archive.keepBothDesc')}</span>
           </button>
           <button
             type="button"
             disabled={extracting}
             data-extract-conflict="skip"
             onclick={() => executeExtract('skip')}
-            class="k-pill k-tap flex h-9 w-full items-center justify-between rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
+            class="k-pill k-tap flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
           >
-            <span>{appStore.t('archive.skipSame')}</span>
-            <span class="text-[11px] opacity-60">{appStore.t('archive.skipSameDesc')}</span>
+            <span class="shrink-0">{appStore.t('archive.skipSame')}</span>
+            <span class="min-w-0 truncate text-[11px] opacity-60">{appStore.t('archive.skipSameDesc')}</span>
           </button>
           <button
             type="button"

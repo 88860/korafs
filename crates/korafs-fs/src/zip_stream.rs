@@ -200,31 +200,50 @@ fn collect_dir_recursive(
     include_hidden: bool,
     out: &mut Vec<RawEntry>,
 ) -> Result<(), std::io::Error> {
-    let mut children: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
-    children.sort_by_key(|e| e.file_name());
-
-    for ent in children {
-        let path = ent.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+    const MAX_DEPTH: usize = 64;
+    const MAX_ENTRIES: usize = 100_000;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), prefix.to_string(), 0)];
+    while let Some((cur_dir, cur_prefix, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
             continue;
         }
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if korafs_core::sandbox::is_forbidden_segment(&name) {
-            continue;
+        let mut children: Vec<_> = std::fs::read_dir(&cur_dir)?.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        let mut subdirs: Vec<(PathBuf, String, usize)> = Vec::new();
+        for ent in children {
+            if out.len() >= MAX_ENTRIES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    "ZIP entry count limit exceeded",
+                ));
+            }
+            let path = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if korafs_core::sandbox::is_forbidden_segment(&name) {
+                continue;
+            }
+            if !include_hidden && name.starts_with('.') {
+                continue;
+            }
+            let (dos_time, dos_date) = dos_datetime(meta.modified().ok());
+            let rel = format!("{cur_prefix}/{name}");
+            if meta.is_dir() {
+                out.push((path.clone(), format!("{rel}/"), true, 0, dos_time, dos_date));
+                if depth < MAX_DEPTH {
+                    subdirs.push((path, rel, depth + 1));
+                }
+            } else if meta.is_file() {
+                out.push((path, rel, false, meta.len(), dos_time, dos_date));
+            }
         }
-        if !include_hidden && name.starts_with('.') {
-            continue;
-        }
-        let (dos_time, dos_date) = dos_datetime(meta.modified().ok());
-        let rel = format!("{prefix}/{name}");
-        if meta.is_dir() {
-            out.push((path.clone(), format!("{rel}/"), true, 0, dos_time, dos_date));
-            collect_dir_recursive(&path, &rel, include_hidden, out)?;
-        } else if meta.is_file() {
-            out.push((path, rel, false, meta.len(), dos_time, dos_date));
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
         }
     }
     Ok(())

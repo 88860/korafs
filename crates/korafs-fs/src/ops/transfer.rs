@@ -38,10 +38,47 @@ pub(crate) fn unique_non_conflicting_path(dst: &Path, is_dir: bool) -> PathBuf {
 
 
 async fn remove_any(p: &Path) -> std::io::Result<()> {
-    if tokio::fs::symlink_metadata(p).await?.is_dir() {
+    let meta = tokio::fs::symlink_metadata(p).await?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
         tokio::fs::remove_dir_all(p).await
     } else {
         tokio::fs::remove_file(p).await
+    }
+}
+
+/// 零数据丢失原子覆盖提交：文件对文件直接 POSIX rename 覆盖；涉及目录或异构类型时先将旧目标移至同目录备份槽，
+/// 仅在新目标 rename 成功后清除备份，若 rename 失败（含 EXDEV/权限错误）则自动回滚恢复旧目标。
+async fn replace_path_safely(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let dst_meta = match tokio::fs::symlink_metadata(dst).await {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let Some(dst_m) = dst_meta else {
+        return tokio::fs::rename(src, dst).await;
+    };
+    let src_is_dir = tokio::fs::symlink_metadata(src)
+        .await
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let dst_is_dir = dst_m.is_dir() && !dst_m.file_type().is_symlink();
+    if !src_is_dir && !dst_is_dir {
+        return tokio::fs::rename(src, dst).await;
+    }
+    let bak = dst.with_file_name(format!(
+        ".korafs_tmp_bak_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    tokio::fs::rename(dst, &bak).await?;
+    match tokio::fs::rename(src, dst).await {
+        Ok(()) => {
+            let _ = remove_any(&bak).await;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tokio::fs::rename(&bak, dst).await;
+            Err(e)
+        }
     }
 }
 
@@ -72,16 +109,22 @@ pub async fn delete_batch(
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
 
-    // 先全量解析并校验所有路径，避免后项非法时前项已移入暂存回收目录
-    let mut validated: Vec<(PathBuf, String)> = Vec::with_capacity(req.paths.len());
+    // 先全量解析并校验所有逻辑叶路径（绝不跟随叶软链，彻底阻断 self -> . 等仓内软链误删挂载根）
+    let mut validated: Vec<(PathBuf, String, bool)> = Vec::with_capacity(req.paths.len());
     for rel in &req.paths {
-        let (_, orig, clean_rel) = core.mounts.resolve_for_user(&req.mount, rel, &user.root_dir, user.readonly, user.can_access_hidden())?;
-        if clean_rel.is_empty() {
+        let (_, canon_root, logical, clean_rel) = core.mounts.resolve_logical_leaf_for_user(
+            &req.mount,
+            rel,
+            &user.root_dir,
+            user.readonly,
+            user.can_access_hidden(),
+        )?;
+        if clean_rel.is_empty() || logical == canon_root {
             return Err(AppError::Forbidden("禁止删除根目录".into()));
         }
-        // 使用 symlink_metadata，确保失效软链接也能被识别并删除
-        if tokio::fs::symlink_metadata(&orig).await.is_ok() {
-            validated.push((orig, clean_rel));
+        // 使用 symlink_metadata，确保失效软链与仓内软链都能仅解除软链本身，绝不跟随删除目标
+        if let Ok(meta) = tokio::fs::symlink_metadata(&logical).await {
+            validated.push((logical, clean_rel, meta.file_type().is_symlink()));
         }
     }
     if validated.is_empty() {
@@ -90,13 +133,14 @@ pub async fn delete_batch(
 
     let trash_tag = uuid::Uuid::new_v4().simple().to_string();
     let trash_dir = mount.path.join(format!(".korafs_trash_{}", &trash_tag[..8]));
-    let trash_ready = tokio::fs::create_dir_all(&trash_dir).await.is_ok();
+    let has_non_symlink = validated.iter().any(|(_, _, is_sym)| !*is_sym);
+    let trash_ready = has_non_symlink && tokio::fs::create_dir_all(&trash_dir).await.is_ok();
 
     let mut deleted: Vec<(PathBuf, String)> = Vec::new();
     let mut staged_in_trash = false;
     let mut failures: Vec<(String, std::io::Error)> = Vec::new();
 
-    for (idx, (orig, clean_rel)) in validated.into_iter().enumerate() {
+    for (idx, (orig, clean_rel, is_symlink)) in validated.into_iter().enumerate() {
         let item_name = orig
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -104,26 +148,33 @@ pub async fn delete_batch(
         let mut removed = false;
         let mut last_err: Option<std::io::Error> = None;
 
-        if trash_ready {
-            let trash_slot = trash_dir.join(format!("item_{idx}"));
-            match tokio::fs::rename(&orig, &trash_slot).await {
-                Ok(()) => {
-                    removed = true;
-                    staged_in_trash = true;
-                }
-                Err(e) => {
-                    last_err = Some(e);
+        if is_symlink {
+            match tokio::fs::remove_file(&orig).await {
+                Ok(()) => removed = true,
+                Err(e) => last_err = Some(e),
+            }
+        } else {
+            if trash_ready {
+                let trash_slot = trash_dir.join(format!("item_{idx}"));
+                match tokio::fs::rename(&orig, &trash_slot).await {
+                    Ok(()) => {
+                        removed = true;
+                        staged_in_trash = true;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
-        }
 
-        if !removed {
-            match remove_any(&orig).await {
-                Ok(()) => {
-                    removed = true;
-                }
-                Err(e) => {
-                    last_err = Some(e);
+            if !removed {
+                match remove_any(&orig).await {
+                    Ok(()) => {
+                        removed = true;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -183,7 +234,7 @@ pub async fn delete_batch(
         };
 
         let core_bg = core.clone();
-        let del_mount = req.mount.clone();
+        let del_mount = mount.name.clone();
         let del_user_root = user.root_dir.clone();
 
         tokio::spawn(async move {
@@ -298,7 +349,7 @@ fn collect_entries_bottom_up(root: &Path) -> Vec<(PathBuf, bool)> {
     files
 }
 
-async fn calc_total_bytes(src: &Path) -> u64 {
+async fn calc_total_bytes(src: &Path, allow_hidden: bool) -> u64 {
     let Ok(meta) = tokio::fs::symlink_metadata(src).await else { return 0 };
     if meta.file_type().is_symlink() {
         return 0;
@@ -311,6 +362,12 @@ async fn calc_total_bytes(src: &Path) -> u64 {
     while let Some(dir) = stack.pop() {
         if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
             while let Ok(Some(ent)) = rd.next_entry().await {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if korafs_core::sandbox::is_forbidden_segment(&name)
+                    || (!allow_hidden && name.starts_with('.'))
+                {
+                    continue;
+                }
                 let Ok(ft) = ent.file_type().await else { continue };
                 if ft.is_symlink() {
                     continue;
@@ -379,10 +436,11 @@ async fn copy_recursive_staged(
     tid: &str,
     label: &str,
     cancel: &CancellationToken,
+    allow_hidden: bool,
 ) -> std::io::Result<()> {
     let mut tr = CopyTracker {
         done: 0,
-        total: calc_total_bytes(&src).await,
+        total: calc_total_bytes(&src, allow_hidden).await,
         db,
         tid,
         label,
@@ -407,6 +465,12 @@ async fn copy_recursive_staged(
         while let Some(ent) = rd.next_entry().await? {
             if cancel.is_cancelled() {
                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "CANCELLED"));
+            }
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if korafs_core::sandbox::is_forbidden_segment(&name)
+                || (!allow_hidden && name.starts_with('.'))
+            {
+                continue;
             }
             let Ok(ft) = ent.file_type().await else { continue };
             if ft.is_symlink() {
@@ -441,18 +505,19 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
         return Err(AppError::BadRequest("不能将文件夹复制到其子目录中".into()));
     }
     let conflict = req.conflict.as_str();
-    let dst_full = if raw_dst_full.exists() {
+    let raw_dst_exists = tokio::fs::symlink_metadata(&raw_dst_full).await.is_ok();
+    let (dst_full, overwrote_dst) = if raw_dst_exists {
         if raw_dst_full == src_full {
-            unique_non_conflicting_path(&raw_dst_full, src_full.is_dir())
+            (unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()), false)
         } else {
             match conflict {
                 "skip" => return Ok(Json(serde_json::json!({ "ok": true, "mode": "skipped" }))),
-                "rename" => unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()),
-                _ => raw_dst_full,
+                "rename" => (unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()), false),
+                _ => (raw_dst_full, true),
             }
         }
     } else {
-        raw_dst_full
+        (raw_dst_full, false)
     };
 
     // 秒完成快路径：单文件 <= 16MB 直接原子复制落盘，不弹假进度条
@@ -468,17 +533,13 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
             let _ = tokio::fs::remove_file(&staging).await;
             return Err(e.into());
         }
-        let overwritten = dst_full.exists();
-        if overwritten {
-            let _ = remove_any(&dst_full).await;
-        }
-        if let Err(e) = tokio::fs::rename(&staging, &dst_full).await {
+        if let Err(e) = replace_path_safely(&staging, &dst_full).await {
             let _ = tokio::fs::remove_file(&staging).await;
             return Err(e.into());
         }
         invalidate_dir_cache_for(&dst_full);
         core.emit_fs_change(&dst_full);
-        if overwritten {
+        if overwrote_dst {
             crate::stream::purge_shares_for_path(&core.db, &dst_mount.name, &dst_rel, &user.root_dir).await;
             korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &dst_full).await;
         }
@@ -503,21 +564,18 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
     let core_bg = core.clone();
     let cp_dst_mount = dst_mount.name.clone();
     let cp_user_root = user.root_dir.clone();
+    let allow_hidden = user.can_access_hidden();
     let tid = task_id.clone();
 
     tokio::spawn(async move {
-        let res = copy_recursive_staged(src_full, staging.clone(), &core_bg.db, &tid, &label, &cancel).await;
+        let res = copy_recursive_staged(src_full, staging.clone(), &core_bg.db, &tid, &label, &cancel, allow_hidden).await;
         let (st, prog, msg) = match res {
             Ok(()) if !cancel.is_cancelled() => {
-                let overwritten = dst_full.exists();
-                if overwritten {
-                    let _ = remove_any(&dst_full).await;
-                }
-                match tokio::fs::rename(&staging, &dst_full).await {
+                match replace_path_safely(&staging, &dst_full).await {
                     Ok(()) => {
                         invalidate_dir_cache_for(&dst_full);
                         core_bg.emit_fs_change(&dst_full);
-                        if overwritten {
+                        if overwrote_dst {
                             crate::stream::purge_shares_for_path(&core_bg.db, &cp_dst_mount, &dst_rel, &cp_user_root).await;
                             korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
                         }
@@ -561,7 +619,13 @@ fn is_cross_device_err(err: &std::io::Error) -> bool {
 }
 
 pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req): Json<TransferPayload>) -> Result<Json<serde_json::Value>, AppError> {
-    let (src_mount, src_full, src_rel) = core.mounts.resolve_for_user(&req.src_mount, &req.src_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let (src_mount, _, src_full, src_rel) = core.mounts.resolve_logical_leaf_for_user(
+        &req.src_mount,
+        &req.src_path,
+        &user.root_dir,
+        user.readonly,
+        user.can_access_hidden(),
+    )?;
     let (dst_mount, raw_dst_full, dst_rel) = core.mounts.resolve_for_user(&req.dst_mount, &req.dst_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
     if src_mount.readonly || dst_mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
@@ -569,8 +633,11 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
     if src_rel.is_empty() || dst_rel.is_empty() {
         return Err(AppError::BadRequest("源路径和目标路径不能为空".into()));
     }
-    if !src_full.exists() {
-        return Err(AppError::NotFound("源文件不存在或已被移动".into()));
+    let src_meta = tokio::fs::symlink_metadata(&src_full)
+        .await
+        .map_err(|_| AppError::NotFound("源文件不存在或已被移动".into()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(AppError::Forbidden("禁止移动软链接".into()));
     }
     if raw_dst_full == src_full {
         return Ok(Json(serde_json::json!({ "ok": true, "mode": "noop" })));
@@ -579,23 +646,22 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
         return Err(AppError::BadRequest("不能将文件夹移动到自身或其子目录中".into()));
     }
     let conflict = req.conflict.as_str();
-    let dst_full = if raw_dst_full.exists() {
+    let raw_dst_exists = tokio::fs::symlink_metadata(&raw_dst_full).await.is_ok();
+    let (dst_full, overwrote_dst) = if raw_dst_exists {
         match conflict {
             "skip" => return Ok(Json(serde_json::json!({ "ok": true, "mode": "skipped" }))),
-            "rename" => unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()),
-            _ => raw_dst_full,
+            "rename" => (unique_non_conflicting_path(&raw_dst_full, src_meta.is_dir()), false),
+            _ => (raw_dst_full, true),
         }
     } else {
-        raw_dst_full
+        (raw_dst_full, false)
     };
     if let Some(parent) = dst_full.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    if req.src_mount == req.dst_mount {
-        if dst_full.exists() && dst_full != src_full {
-            remove_any(&dst_full).await?;
-        }
-        match tokio::fs::rename(&src_full, &dst_full).await {
+    let same_mount = src_mount.name == dst_mount.name && src_mount.path == dst_mount.path;
+    if same_mount {
+        match replace_path_safely(&src_full, &dst_full).await {
             Ok(()) => {
                 invalidate_dir_cache_for(&src_full);
                 invalidate_dir_cache_for(&dst_full);
@@ -604,14 +670,16 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
                 let final_name = dst_full.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let bg_db = core.db.clone();
                 let bg_thumbs = core.config.media.thumbs_dir.clone();
-                let bg_src_mount = req.src_mount.clone();
-                let bg_dst_mount = req.dst_mount.clone();
+                let bg_src_mount = src_mount.name.clone();
+                let bg_dst_mount = dst_mount.name.clone();
                 let bg_user_root = user.root_dir.clone();
                 tokio::spawn(async move {
                     crate::stream::purge_shares_for_path(&bg_db, &bg_src_mount, &src_rel, &bg_user_root).await;
-                    crate::stream::purge_shares_for_path(&bg_db, &bg_dst_mount, &dst_rel, &bg_user_root).await;
+                    if overwrote_dst {
+                        crate::stream::purge_shares_for_path(&bg_db, &bg_dst_mount, &dst_rel, &bg_user_root).await;
+                        korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &dst_full).await;
+                    }
                     korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &src_full).await;
-                    korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &dst_full).await;
                 });
                 return Ok(Json(serde_json::json!({ "ok": true, "mode": "atomic_rename", "name": final_name })));
             }
@@ -619,7 +687,7 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
                 return Err(e.into());
             }
             Err(_) => {
-                // 仅当同一挂载点下存在跨分区/跨子挂载(EXDEV)时才回退为流式复制+删除
+                // 仅当同一挂载点下存在跨分区/跨子挂载(EXDEV)时才回退为流式复制+删除（旧目标未被破坏）
             }
         }
     }
@@ -640,18 +708,16 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
     core.task_tokens.insert(task_id.clone(), cancel.clone());
     let core_bg = core.clone();
     let tid = task_id.clone();
-    let mv_src_mount = req.src_mount.clone();
-    let mv_dst_mount = req.dst_mount.clone();
+    let mv_src_mount = src_mount.name.clone();
+    let mv_dst_mount = dst_mount.name.clone();
     let mv_user_root = user.root_dir.clone();
+    let allow_hidden = user.can_access_hidden();
 
     tokio::spawn(async move {
-        let res = copy_recursive_staged(src_full.clone(), staging.clone(), &core_bg.db, &tid, &label, &cancel).await;
+        let res = copy_recursive_staged(src_full.clone(), staging.clone(), &core_bg.db, &tid, &label, &cancel, allow_hidden).await;
         let (st, prog, msg) = match res {
             Ok(()) if !cancel.is_cancelled() => {
-                if dst_full.exists() {
-                    let _ = remove_any(&dst_full).await;
-                }
-                match tokio::fs::rename(&staging, &dst_full).await {
+                match replace_path_safely(&staging, &dst_full).await {
                     Ok(()) => {
                         let _ = remove_any(&src_full).await;
                         invalidate_dir_cache_for(&src_full);
@@ -659,9 +725,11 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
                         core_bg.emit_fs_change(&src_full);
                         core_bg.emit_fs_change(&dst_full);
                         crate::stream::purge_shares_for_path(&core_bg.db, &mv_src_mount, &src_rel, &mv_user_root).await;
-                        crate::stream::purge_shares_for_path(&core_bg.db, &mv_dst_mount, &dst_rel, &mv_user_root).await;
+                        if overwrote_dst {
+                            crate::stream::purge_shares_for_path(&core_bg.db, &mv_dst_mount, &dst_rel, &mv_user_root).await;
+                            korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
+                        }
                         korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &src_full).await;
-                        korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
                         ("done", 100, format!("移动完成：{name}"))
                     }
                     Err(_) => {
@@ -705,8 +773,29 @@ pub async fn transfer_batch(
     let verb = if is_copy { "复制" } else { "移动" };
 
     let mut resolved = Vec::with_capacity(req.items.len());
+    let mut canonical_src_mount = String::new();
+    let mut canonical_dst_mount = String::new();
+    let mut same_mount = false;
     for item in &req.items {
-        let (src_mount, src_full, src_rel) = core.mounts.resolve_for_user(&req.src_mount, &item.src_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+        let (src_mount, src_full, src_rel) = if is_copy {
+            core.mounts.resolve_for_user(&req.src_mount, &item.src_path, &user.root_dir, user.readonly, user.can_access_hidden())?
+        } else {
+            let (m, _, logical, rel) = core.mounts.resolve_logical_leaf_for_user(
+                &req.src_mount,
+                &item.src_path,
+                &user.root_dir,
+                user.readonly,
+                user.can_access_hidden(),
+            )?;
+            if tokio::fs::symlink_metadata(&logical)
+                .await
+                .map(|md| md.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(AppError::Forbidden("禁止移动软链接".into()));
+            }
+            (m, logical, rel)
+        };
         let (dst_mount, dst_full, dst_rel) = core.mounts.resolve_for_user(&req.dst_mount, &item.dst_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
         if dst_mount.readonly || (!is_copy && src_mount.readonly) {
             return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
@@ -716,6 +805,11 @@ pub async fn transfer_batch(
         }
         if dst_full.starts_with(&src_full) && dst_full != src_full {
             return Err(AppError::BadRequest(format!("不能将文件夹{verb}到其子目录中")));
+        }
+        if canonical_src_mount.is_empty() {
+            canonical_src_mount = src_mount.name.clone();
+            canonical_dst_mount = dst_mount.name.clone();
+            same_mount = src_mount.name == dst_mount.name && src_mount.path == dst_mount.path;
         }
         if !is_copy && dst_full == src_full {
             continue;
@@ -729,37 +823,35 @@ pub async fn transfer_batch(
     }
 
     // 秒完成快路径：同盘批量移动 <= 32 项直接原子 rename 完成，不弹多余进度条
-    if !is_copy && req.src_mount == req.dst_mount && total <= 32 {
+    if !is_copy && same_mount && total <= 32 {
         let mut remaining = Vec::new();
-        let mut moved_cleanup: Vec<(PathBuf, String, PathBuf, String)> = Vec::new();
+        let mut moved_cleanup: Vec<(PathBuf, String, PathBuf, String, bool)> = Vec::new();
         let mut fallback_to_async = false;
         for (src_full, src_rel, raw_dst_full, dst_rel) in resolved {
             if fallback_to_async {
                 remaining.push((src_full, src_rel, raw_dst_full, dst_rel));
                 continue;
             }
-            let dst_full = if raw_dst_full.exists() {
+            let raw_exists = tokio::fs::symlink_metadata(&raw_dst_full).await.is_ok();
+            let (dst_full, overwrote_dst) = if raw_exists {
                 match req.conflict.as_str() {
                     "skip" => continue,
-                    "rename" => unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()),
-                    _ => raw_dst_full,
+                    "rename" => (unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()), false),
+                    _ => (raw_dst_full, true),
                 }
             } else {
-                raw_dst_full
+                (raw_dst_full, false)
             };
             if let Some(p) = dst_full.parent() {
                 let _ = tokio::fs::create_dir_all(p).await;
             }
-            if dst_full.exists() {
-                let _ = remove_any(&dst_full).await;
-            }
-            match tokio::fs::rename(&src_full, &dst_full).await {
+            match replace_path_safely(&src_full, &dst_full).await {
                 Ok(()) => {
                     invalidate_dir_cache_for(&src_full);
                     invalidate_dir_cache_for(&dst_full);
                     core.emit_fs_change(&src_full);
                     core.emit_fs_change(&dst_full);
-                    moved_cleanup.push((src_full, src_rel, dst_full, dst_rel));
+                    moved_cleanup.push((src_full, src_rel, dst_full, dst_rel, overwrote_dst));
                 }
                 Err(e) if is_cross_device_err(&e) => {
                     fallback_to_async = true;
@@ -773,15 +865,17 @@ pub async fn transfer_batch(
         if !moved_cleanup.is_empty() {
             let bg_db = core.db.clone();
             let bg_thumbs = core.config.media.thumbs_dir.clone();
-            let bg_src_mount = req.src_mount.clone();
-            let bg_dst_mount = req.dst_mount.clone();
+            let bg_src_mount = canonical_src_mount.clone();
+            let bg_dst_mount = canonical_dst_mount.clone();
             let bg_user_root = user.root_dir.clone();
             tokio::spawn(async move {
-                for (sf, sr, df, dr) in moved_cleanup {
+                for (sf, sr, df, dr, overwrote) in moved_cleanup {
                     crate::stream::purge_shares_for_path(&bg_db, &bg_src_mount, &sr, &bg_user_root).await;
-                    crate::stream::purge_shares_for_path(&bg_db, &bg_dst_mount, &dr, &bg_user_root).await;
                     korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &sf).await;
-                    korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &df).await;
+                    if overwrote {
+                        crate::stream::purge_shares_for_path(&bg_db, &bg_dst_mount, &dr, &bg_user_root).await;
+                        korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &df).await;
+                    }
                 }
             });
         }
@@ -809,9 +903,10 @@ pub async fn transfer_batch(
     let core_bg = core.clone();
     let tid = task_id.clone();
     let conflict = req.conflict.clone();
-    let src_mount_name = req.src_mount.clone();
-    let dst_mount_name = req.dst_mount.clone();
+    let src_mount_name = canonical_src_mount;
+    let dst_mount_name = canonical_dst_mount;
     let user_root = user.root_dir.clone();
+    let allow_hidden = user.can_access_hidden();
 
     tokio::spawn(async move {
         let mut done_count = 0usize;
@@ -820,9 +915,10 @@ pub async fn transfer_batch(
             if cancel.is_cancelled() {
                 break;
             }
-            let dst_full = if raw_dst_full.exists() {
+            let raw_exists = tokio::fs::symlink_metadata(&raw_dst_full).await.is_ok();
+            let (dst_full, overwrote_dst) = if raw_exists {
                 if is_copy && raw_dst_full == src_full {
-                    unique_non_conflicting_path(&raw_dst_full, src_full.is_dir())
+                    (unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()), false)
                 } else {
                     match conflict.as_str() {
                         "skip" => {
@@ -837,25 +933,22 @@ pub async fn transfer_batch(
                                 .await;
                             continue;
                         }
-                        "rename" => unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()),
-                        _ => raw_dst_full,
+                        "rename" => (unique_non_conflicting_path(&raw_dst_full, src_full.is_dir()), false),
+                        _ => (raw_dst_full, true),
                     }
                 }
             } else {
-                raw_dst_full
+                (raw_dst_full, false)
             };
 
             if let Some(parent) = dst_full.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
 
-            let mut need_copy_fallback = is_copy || src_mount_name != dst_mount_name;
+            let mut need_copy_fallback = is_copy || !same_mount;
             let mut step_ok = false;
             if !need_copy_fallback {
-                if dst_full.exists() && dst_full != src_full {
-                    let _ = remove_any(&dst_full).await;
-                }
-                match tokio::fs::rename(&src_full, &dst_full).await {
+                match replace_path_safely(&src_full, &dst_full).await {
                     Ok(()) => {
                         invalidate_dir_cache_for(&src_full);
                         invalidate_dir_cache_for(&dst_full);
@@ -872,9 +965,11 @@ pub async fn transfer_batch(
                         let dr = dst_rel.clone();
                         tokio::spawn(async move {
                             crate::stream::purge_shares_for_path(&bg_db, &sm, &sr, &ur).await;
-                            crate::stream::purge_shares_for_path(&bg_db, &dm, &dr, &ur).await;
                             korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &sf).await;
-                            korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &df).await;
+                            if overwrote_dst {
+                                crate::stream::purge_shares_for_path(&bg_db, &dm, &dr, &ur).await;
+                                korafs_core::db::purge_thumbs_for_path(&bg_db, &bg_thumbs, &df).await;
+                            }
                         });
                         step_ok = true;
                     }
@@ -889,32 +984,25 @@ pub async fn transfer_batch(
             if need_copy_fallback {
                 step_ok = {
                 let staging = dst_full.with_file_name(format!(".korafs_tmp_bt_{}_{}", &tid[..8], idx));
-                match copy_recursive_staged(src_full.clone(), staging.clone(), &core_bg.db, &tid, &label, &cancel).await {
-                    Ok(()) if !cancel.is_cancelled() => {
-                        let overwritten = dst_full.exists();
-                        if overwritten {
-                            let _ = remove_any(&dst_full).await;
-                        }
-                        if tokio::fs::rename(&staging, &dst_full).await.is_ok() {
-                            invalidate_dir_cache_for(&dst_full);
-                            core_bg.emit_fs_change(&dst_full);
-                            if !is_copy {
-                                let _ = remove_any(&src_full).await;
-                                invalidate_dir_cache_for(&src_full);
-                                core_bg.emit_fs_change(&src_full);
-                                crate::stream::purge_shares_for_path(&core_bg.db, &src_mount_name, &src_rel, &user_root).await;
-                                crate::stream::purge_shares_for_path(&core_bg.db, &dst_mount_name, &dst_rel, &user_root).await;
-                                korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &src_full).await;
-                                korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
-                            } else if overwritten {
+                match copy_recursive_staged(src_full.clone(), staging.clone(), &core_bg.db, &tid, &label, &cancel, allow_hidden).await {
+                    Ok(()) if !cancel.is_cancelled() && replace_path_safely(&staging, &dst_full).await.is_ok() => {
+                        invalidate_dir_cache_for(&dst_full);
+                        core_bg.emit_fs_change(&dst_full);
+                        if !is_copy {
+                            let _ = remove_any(&src_full).await;
+                            invalidate_dir_cache_for(&src_full);
+                            core_bg.emit_fs_change(&src_full);
+                            crate::stream::purge_shares_for_path(&core_bg.db, &src_mount_name, &src_rel, &user_root).await;
+                            korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &src_full).await;
+                            if overwrote_dst {
                                 crate::stream::purge_shares_for_path(&core_bg.db, &dst_mount_name, &dst_rel, &user_root).await;
                                 korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
                             }
-                            true
-                        } else {
-                            let _ = remove_any(&staging).await;
-                            false
+                        } else if overwrote_dst {
+                            crate::stream::purge_shares_for_path(&core_bg.db, &dst_mount_name, &dst_rel, &user_root).await;
+                            korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
                         }
+                        true
                     }
                     _ => {
                         let _ = remove_any(&staging).await;

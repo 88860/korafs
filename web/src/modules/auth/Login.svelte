@@ -34,7 +34,12 @@
   const loginStyle = $derived<LoginStyleId>(normalizeLoginStyle(ui.login_style));
   const titleText = $derived(ui.login_title || ui.site_title || 'KoraFS');
   const subtitleText = $derived((ui.login_subtitle || '').trim());
-  const buttonText = $derived((ui.login_button_text || '').trim() || appStore.t('auth.login'));
+  const rawButtonText = $derived((ui.login_button_text || '').trim());
+  const buttonText = $derived(
+    !rawButtonText || (rawButtonText === '登录' && appStore.lang !== 'zh-cn')
+      ? appStore.t('auth.login')
+      : rawButtonText
+  );
   const iconSrc = $derived(getEffectiveSiteIcon(ui));
   const hasCustomBg = $derived(ui.bg_pattern === 'custom' && Boolean((ui.bg_custom || '').trim()));
   const customBgStyle = $derived(
@@ -192,148 +197,155 @@
 
 {#if loginStyle === 'split'}
   <!-- Enterprise Two-Column Split (Desktop) / Clean Single Column (Mobile) -->
-  <div
-    class="no-scrollbar grid min-h-dvh w-full grid-cols-1 overflow-y-auto lg:grid-cols-[1.08fr_1fr]"
-    style={customBgStyle}
-  >
-    <div
-      class="hidden flex-col justify-between border-r border-[var(--border-subtle)] p-12 lg:flex {hasCustomBg ? 'bg-black/20 backdrop-blur-md dark:bg-black/35' : 'bg-[var(--bg-sidebar)]'}"
-    >
-      <div class="flex items-center gap-2.5">
-        <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
-        <span class="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</span>
-      </div>
-
-      <div class="max-w-md space-y-3">
-        <div class="font-mono text-[12px] uppercase tracking-wider text-[var(--text-muted)]">
-          {dateStr} · {timeStr}
+  <div class="no-scrollbar h-full w-full overflow-y-auto" style={customBgStyle}>
+    <div class="grid min-h-full w-full grid-cols-1 lg:grid-cols-[1.08fr_1fr]">
+      <div
+        class="hidden flex-col justify-between border-r border-[var(--border-subtle)] p-12 lg:flex {hasCustomBg ? 'bg-black/20 backdrop-blur-md dark:bg-black/35' : 'bg-[var(--bg-sidebar)]'}"
+      >
+        <div class="flex items-center gap-2.5">
+          <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
+          <span class="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</span>
         </div>
-        <h1 class="text-3xl font-semibold tracking-tight text-[var(--text-primary)]">
-          {titleText}
-        </h1>
-        {#if subtitleText}
-          <p class="text-[14px] leading-relaxed text-[var(--text-secondary)]">{subtitleText}</p>
-        {/if}
-      </div>
 
-      <div class="text-[12px] text-[var(--text-muted)]">
-        {appStore.lang === 'en' ? 'Private File & Media Workspace' : appStore.lang === 'zh-tw' ? '私有檔案與媒體工作台' : '私有文件与媒体工作台'}
-      </div>
-    </div>
-
-    <div class="flex min-h-dvh items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}">
-      <form onsubmit={submit} class="k-view-enter w-full max-w-[360px] space-y-6 {hasCustomBg ? 'glass-panel rounded-2xl p-6 sm:p-7' : ''}">
-        <div class="space-y-1.5">
-          <div class="mb-4 flex items-center gap-2.5 lg:hidden">
-            <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
-            <span class="text-[15px] font-semibold tracking-tight">{titleText}</span>
+        <div class="max-w-md space-y-3">
+          <div class="font-mono text-[12px] uppercase tracking-wider text-[var(--text-muted)]">
+            {dateStr} · {timeStr}
           </div>
-          <h2 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
-            {appStore.t('auth.login')}
-          </h2>
+          <h1 class="text-3xl font-semibold tracking-tight text-[var(--text-primary)]">
+            {titleText}
+          </h1>
           {#if subtitleText}
-            <p class="text-[13px] text-[var(--text-secondary)] lg:hidden">{subtitleText}</p>
+            <p class="text-[14px] leading-relaxed text-[var(--text-secondary)]">{subtitleText}</p>
           {/if}
         </div>
-        {@render formFields()}
-      </form>
+
+        <div class="text-[12px] text-[var(--text-muted)]">
+          {appStore.lang === 'en' ? 'Private File & Media Workspace' : appStore.lang === 'zh-tw' ? '私有檔案與媒體工作台' : '私有文件与媒体工作台'}
+        </div>
+      </div>
+
+      <div class="flex min-h-full items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}">
+        <form onsubmit={submit} class="k-view-enter w-full max-w-[360px] space-y-6 {hasCustomBg ? 'glass-panel rounded-2xl p-6 sm:p-7' : ''}">
+          <div class="space-y-1.5">
+            <div class="mb-4 flex items-center gap-2.5 lg:hidden">
+              <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
+              <span class="text-[15px] font-semibold tracking-tight">{titleText}</span>
+            </div>
+            <h2 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+              {appStore.t('auth.login')}
+            </h2>
+            {#if subtitleText}
+              <p class="text-[13px] text-[var(--text-secondary)] lg:hidden">{subtitleText}</p>
+            {/if}
+          </div>
+          {@render formFields()}
+        </form>
+      </div>
     </div>
   </div>
 {:else if loginStyle === 'clock'}
   <!-- Editorial Clock + Form -->
-  <div class="no-scrollbar flex min-h-dvh w-full items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
-    <div class="grid w-full max-w-[780px] grid-cols-1 gap-8 md:grid-cols-[1fr_360px] md:items-center">
-      <div class="space-y-3 text-center md:text-left">
-        <div class="inline-flex items-center gap-2.5">
-          <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
-          <span class="text-[15px] font-semibold tracking-tight">{titleText}</span>
+  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+    <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
+      <div class="grid w-full max-w-[780px] grid-cols-1 gap-8 md:grid-cols-[1fr_360px] md:items-center">
+        <div class="space-y-3 text-center md:text-left">
+          <div class="inline-flex items-center gap-2.5">
+            <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
+            <span class="text-[15px] font-semibold tracking-tight">{titleText}</span>
+          </div>
+          <div class="font-mono text-5xl font-light tracking-tight tabular-nums text-[var(--text-primary)] sm:text-6xl">
+            {timeStr}
+          </div>
+          <div class="text-[13px] text-[var(--text-muted)]">{dateStr}</div>
+          {#if subtitleText}
+            <p class="mx-auto max-w-xs text-[13px] leading-relaxed text-[var(--text-secondary)] md:mx-0">{subtitleText}</p>
+          {/if}
         </div>
-        <div class="font-mono text-5xl font-light tracking-tight tabular-nums text-[var(--text-primary)] sm:text-6xl">
-          {timeStr}
-        </div>
-        <div class="text-[13px] text-[var(--text-muted)]">{dateStr}</div>
-        {#if subtitleText}
-          <p class="max-w-xs text-[13px] leading-relaxed text-[var(--text-secondary)] mx-auto md:mx-0">{subtitleText}</p>
-        {/if}
-      </div>
 
-      <form
-        onsubmit={submit}
-        class="glass-panel k-view-enter w-full space-y-5 rounded-xl p-6 sm:p-7"
-      >
-        <div class="space-y-1">
-          <h2 class="text-[16px] font-semibold tracking-tight">{appStore.t('auth.login')}</h2>
-        </div>
-        {@render formFields()}
-      </form>
+        <form
+          onsubmit={submit}
+          class="glass-panel k-view-enter w-full space-y-5 rounded-xl p-6 sm:p-7"
+        >
+          <div class="space-y-1">
+            <h2 class="text-[16px] font-semibold tracking-tight">{appStore.t('auth.login')}</h2>
+          </div>
+          {@render formFields()}
+        </form>
+      </div>
     </div>
   </div>
 {:else if loginStyle === 'minimal'}
   <!-- Pure Borderless Minimal -->
-  <div class="no-scrollbar flex min-h-dvh w-full items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
-    <form onsubmit={submit} class="k-view-enter w-full max-w-[360px] space-y-6 {hasCustomBg ? 'glass-panel rounded-2xl p-6 sm:p-7' : ''}">
-      <div class="space-y-2">
-        <img src={iconSrc} alt="logo" class="h-9 w-9 rounded-md object-contain" />
-        <h1 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</h1>
-        {#if subtitleText}
-          <p class="text-[13px] text-[var(--text-secondary)]">{subtitleText}</p>
-        {/if}
-      </div>
-      {@render formFields()}
-    </form>
-  </div>
-{:else if loginStyle === 'elevated'}
-  <!-- Clean Centered Elevated Card -->
-  <div class="no-scrollbar flex min-h-dvh w-full items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
-    <form
-      onsubmit={submit}
-      class="glass-panel k-view-enter w-full max-w-[380px] space-y-6 rounded-xl p-6 sm:p-8"
-      style="box-shadow: var(--shadow-md);"
-    >
-      <div class="flex flex-col items-center space-y-2.5 text-center">
-        <img src={iconSrc} alt="logo" class="h-11 w-11 rounded-lg object-contain" />
-        <h1 class="text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</h1>
-        {#if subtitleText}
-          <p class="text-[13px] text-[var(--text-secondary)]">{subtitleText}</p>
-        {/if}
-      </div>
-      {@render formFields()}
-    </form>
-  </div>
-{:else}
-  <!-- Default: Focused Precision Card -->
-  <div class="no-scrollbar flex min-h-dvh w-full items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
-    <div class="w-full max-w-[380px] space-y-5">
-      <div class="flex items-center justify-between px-1">
-        <div class="flex items-center gap-2.5">
-          <img src={iconSrc} alt="logo" class="h-7 w-7 rounded-md object-contain" />
-          <span class="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</span>
-        </div>
-        <button
-          type="button"
-          onclick={() => appStore.toggleQuickTheme()}
-          class="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-          title={appStore.theme === 'dark' ? (appStore.lang === 'en' ? 'Switch to Light' : appStore.lang === 'zh-tw' ? '切換至淺色模式' : '切换至浅色模式') : (appStore.lang === 'en' ? 'Switch to Dark' : appStore.lang === 'zh-tw' ? '切換至深色模式' : '切换至深色模式')}
-        >
-          {#if appStore.theme === 'dark'}
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg>
-          {:else}
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></svg>
-          {/if}
-        </button>
-      </div>
-
-      <form onsubmit={submit} class="glass-panel k-view-enter space-y-5 rounded-xl p-6 sm:p-7">
-        <div class="space-y-1">
-          <h1 class="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
-            {appStore.t('auth.login')}
-          </h1>
+  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+    <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
+      <form onsubmit={submit} class="k-view-enter w-full max-w-[360px] space-y-6 {hasCustomBg ? 'glass-panel rounded-2xl p-6 sm:p-7' : ''}">
+        <div class="space-y-2">
+          <img src={iconSrc} alt="logo" class="h-9 w-9 rounded-md object-contain" />
+          <h1 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</h1>
           {#if subtitleText}
             <p class="text-[13px] text-[var(--text-secondary)]">{subtitleText}</p>
           {/if}
         </div>
         {@render formFields()}
       </form>
+    </div>
+  </div>
+{:else if loginStyle === 'elevated'}
+  <!-- Clean Centered Elevated Card -->
+  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+    <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
+      <form
+        onsubmit={submit}
+        class="glass-panel k-view-enter w-full max-w-[380px] space-y-6 rounded-xl p-6 sm:p-8"
+        style="box-shadow: var(--shadow-md);"
+      >
+        <div class="flex flex-col items-center space-y-2.5 text-center">
+          <img src={iconSrc} alt="logo" class="h-11 w-11 rounded-lg object-contain" />
+          <h1 class="text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</h1>
+          {#if subtitleText}
+            <p class="text-[13px] text-[var(--text-secondary)]">{subtitleText}</p>
+          {/if}
+        </div>
+        {@render formFields()}
+      </form>
+    </div>
+  </div>
+{:else}
+  <!-- Default: Focused Precision Card -->
+  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+    <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
+      <div class="w-full max-w-[380px] space-y-5">
+        <div class="flex items-center justify-between px-1">
+          <div class="flex items-center gap-2.5">
+            <img src={iconSrc} alt="logo" class="h-7 w-7 rounded-md object-contain" />
+            <span class="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</span>
+          </div>
+          <button
+            type="button"
+            onclick={() => appStore.toggleQuickTheme(!previewMode)}
+            class="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            title={appStore.theme === 'dark' ? (appStore.lang === 'en' ? 'Switch to Light' : appStore.lang === 'zh-tw' ? '切換至淺色模式' : '切换至浅色模式') : (appStore.lang === 'en' ? 'Switch to Dark' : appStore.lang === 'zh-tw' ? '切換至深色模式' : '切换至深色模式')}
+          >
+            {#if appStore.theme === 'dark'}
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg>
+            {:else}
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></svg>
+            {/if}
+          </button>
+        </div>
+
+        <form onsubmit={submit} class="glass-panel k-view-enter space-y-5 rounded-xl p-6 sm:p-7">
+          <div class="space-y-1">
+            <h1 class="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+              {appStore.t('auth.login')}
+            </h1>
+            {#if subtitleText}
+              <p class="text-[13px] text-[var(--text-secondary)]">{subtitleText}</p>
+            {/if}
+          </div>
+          {@render formFields()}
+        </form>
+      </div>
     </div>
   </div>
 {/if}

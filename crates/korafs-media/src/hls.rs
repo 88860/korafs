@@ -15,6 +15,7 @@ use korafs_core::context::CoreState;
 use korafs_core::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::path::Path as StdPath;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -24,7 +25,7 @@ pub struct HlsSession {
     pub user_id: i64,
     pub dir: std::path::PathBuf,
     pub child: Mutex<Child>,
-    pub last_heartbeat: Mutex<i64>,
+    pub last_heartbeat: AtomicI64,
 }
 
 pub struct HlsManager {
@@ -38,6 +39,10 @@ impl HlsManager {
         let _ = std::fs::create_dir_all(&config.hls_tmp_dir);
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("korafs_hls"));
         Self { config, sessions: DashMap::new() }
+    }
+
+    pub fn is_session_active(&self, id: &str) -> bool {
+        self.sessions.contains_key(id)
     }
 
     pub async fn kill_all(&self) {
@@ -63,12 +68,12 @@ pub fn spawn_reaper(hls: Arc<HlsManager>) {
                 continue;
             }
             let now = chrono::Utc::now().timestamp();
-            let mut expired = Vec::new();
-            for entry in hls.sessions.iter() {
-                if now - *entry.value().last_heartbeat.lock().await > timeout {
-                    expired.push(entry.key().clone());
-                }
-            }
+            let expired: Vec<String> = hls
+                .sessions
+                .iter()
+                .filter(|entry| now - entry.value().last_heartbeat.load(Ordering::Relaxed) > timeout)
+                .map(|entry| entry.key().clone())
+                .collect();
             for id in expired {
                 if let Some((_, sess)) = hls.sessions.remove(&id) {
                     let mut child = sess.child.lock().await;
@@ -416,7 +421,7 @@ pub async fn start_hls(
         req.video_codec.as_deref().map(|c| c.to_ascii_lowercase()).as_deref(),
         None | Some("h264" | "hevc" | "vp9" | "av1")
     );
-    if !req.force_transcode && remux_video_supported {
+    if !req.force_transcode && !req.is_interlaced && remux_video_supported {
         let would_copy_audio = matches!(req.audio_codec.as_deref(), Some("aac" | "mp3"));
         attempts.push(HlsAttempt { pipeline: None, use_hw_decode: false, force_audio_transcode: false, force_genpts: false, use_mpegts: false });
         if would_copy_audio {
@@ -426,7 +431,8 @@ pub async fn start_hls(
         attempts.push(HlsAttempt { pipeline: None, use_hw_decode: false, force_audio_transcode: true, force_genpts: true, use_mpegts: false });
     }
     if detected_hw.is_hardware() {
-        if detected_hw.has_hw_decode() {
+        // 隔行扫描视频需经软件 yadif 去隔行滤镜，跳过硬件帧解码路径以免 hwaccel 像素格式不兼容
+        if detected_hw.has_hw_decode() && !req.is_interlaced {
             attempts.push(HlsAttempt { pipeline: Some(detected_hw), use_hw_decode: true, force_audio_transcode: true, force_genpts: true, use_mpegts: false });
         }
         attempts.push(HlsAttempt { pipeline: Some(detected_hw), use_hw_decode: false, force_audio_transcode: true, force_genpts: true, use_mpegts: false });
@@ -494,13 +500,11 @@ pub async fn start_hls(
 
     const MAX_HLS_SESSIONS: usize = 4;
     while hls.sessions.len() >= MAX_HLS_SESSIONS {
-        let mut oldest: Option<(String, i64)> = None;
-        for entry in hls.sessions.iter() {
-            let hb = *entry.value().last_heartbeat.lock().await;
-            if oldest.as_ref().is_none_or(|(_, t)| hb < *t) {
-                oldest = Some((entry.key().clone(), hb));
-            }
-        }
+        let oldest = hls
+            .sessions
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().last_heartbeat.load(Ordering::Relaxed)))
+            .min_by_key(|(_, hb)| *hb);
         if let Some((evict_id, _)) = oldest {
             if let Some((_, sess)) = hls.sessions.remove(&evict_id) {
                 let mut c = sess.child.lock().await;
@@ -521,7 +525,7 @@ pub async fn start_hls(
             user_id: user.user_id,
             dir: out_dir,
             child: Mutex::new(child),
-            last_heartbeat: Mutex::new(chrono::Utc::now().timestamp()),
+            last_heartbeat: AtomicI64::new(chrono::Utc::now().timestamp()),
         },
     );
     dir_guard.armed = false;
@@ -542,7 +546,7 @@ pub async fn heartbeat_hls(
         if !user.is_admin() && sess.user_id != user.user_id {
             return Err(AppError::Forbidden("无权操作他人的播放会话".into()));
         }
-        *sess.last_heartbeat.lock().await = chrono::Utc::now().timestamp();
+        sess.last_heartbeat.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         return Ok(Json(serde_json::json!({ "ok": true })));
     }
     Err(AppError::NotFound("播放会话已过期".into()))
@@ -591,7 +595,7 @@ pub async fn serve_hls_file(
         if !user.is_admin() && sess.user_id != user.user_id {
             return Err(AppError::Forbidden("无权访问他人的播放会话".into()));
         }
-        *sess.last_heartbeat.lock().await = chrono::Utc::now().timestamp();
+        sess.last_heartbeat.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         sess.dir.clone()
     };
     let full = sess_dir.join(&file);

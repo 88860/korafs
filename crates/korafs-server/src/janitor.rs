@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub fn spawn_janitor(
     core: CoreState,
     downloaders: Arc<korafs_downloader::hub::DownloaderHub>,
+    hls: Arc<korafs_media::hls::HlsManager>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -107,13 +108,17 @@ pub fn spawn_janitor(
             // 7. 清理源文件已删除或无索引的孤立缩略图缓存
             korafs_core::db::sweep_orphan_thumbs(&core.db, &core.config.media.thumbs_dir).await;
 
-            // 8. 清理超过 2 小时的孤儿 HLS 转码临时目录（同时覆盖主目录与 /tmp/korafs_hls 回退目录）
+            // 8. 清理超过 2 小时的孤儿 HLS 转码临时目录（跳过仍在活跃播放的会话，同时覆盖 /tmp/korafs_hls 回退目录）
             for hls_base in [
                 core.config.media.hls_tmp_dir.clone(),
                 std::env::temp_dir().join("korafs_hls"),
             ] {
                 if let Ok(mut rd) = tokio::fs::read_dir(&hls_base).await {
                     while let Ok(Some(ent)) = rd.next_entry().await {
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        if hls.is_session_active(&name) {
+                            continue;
+                        }
                         let stale = ent
                             .metadata()
                             .await

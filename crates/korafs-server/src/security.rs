@@ -47,6 +47,7 @@ fn is_blocked_scanner_probe(raw_path: &str, raw_query: &str) -> bool {
             || seg == ".env"
             || seg.starts_with(".env.")
             || seg.starts_with(".korafs_")
+            || seg == ".korafs-meta"
             || seg == ".htaccess"
             || seg == ".htpasswd"
             || seg == ".ds_store"
@@ -56,7 +57,7 @@ fn is_blocked_scanner_probe(raw_path: &str, raw_query: &str) -> bool {
     }
 
     // 逐参数按路径段精确比对 ".."，避免对包含 "..." 省略号的合法文件名（如 "Wait...txt"）产生 401 误杀
-    if q_dec.contains('\0') || q_dec.contains(".korafs_") {
+    if q_dec.contains('\0') || q_dec.contains(".korafs_") || q_dec.contains(".korafs-meta") {
         return true;
     }
     for kv in raw_query.split('&') {

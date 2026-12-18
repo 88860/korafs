@@ -94,7 +94,6 @@
   let pdfPageCount = $state(0);
   let pdfCurrentPage = $state(1);
   let pdfZoom = $state<'fit' | number>('fit');
-  let pdfRendering = $state(false);
   let pdfContainerEl = $state<HTMLDivElement | null>(null);
   let pdfRenderGen = 0;
 
@@ -199,7 +198,9 @@
     clearBlobUrls();
     if (kind === 'pdf') {
       const buf = await fetchRawBytes();
+      if (isDestroyed) return;
       const pdfjsLib = await import('pdfjs-dist');
+      if (isDestroyed) return;
       pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
       if (pdfDoc) {
         try {
@@ -208,7 +209,14 @@
         pdfDoc = null;
       }
       const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
-      pdfDoc = await loadingTask.promise;
+      const loadedDoc: any = await loadingTask.promise;
+      if (isDestroyed) {
+        try {
+          await loadedDoc?.destroy?.();
+        } catch {}
+        return;
+      }
+      pdfDoc = loadedDoc;
       pdfPageCount = pdfDoc.numPages || 0;
       pdfCurrentPage = 1;
       return;
@@ -218,17 +226,23 @@
       const res = await api<{ content: string }>(
         `/fs/text?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}`
       );
+      if (isDestroyed) return;
       textContent = res.content ?? '';
       return;
     }
 
     const buf = await fetchRawBytes();
+    if (isDestroyed) return;
 
     if (kind === 'sheet') {
       const { parseSpreadsheet } = await import('../../shared/utils/spreadsheet');
       const rawTabs = await parseSpreadsheet(buf, ext);
+      if (isDestroyed) return;
       const parsed: SheetTab[] = rawTabs.map((tab) => {
-        const colCount = Math.max(6, ...tab.rows.map((r) => r.length));
+        let colCount = 6;
+        for (const r of tab.rows) {
+          if (r.length > colCount) colCount = r.length;
+        }
         const normalized = (tab.rows.length > 0 ? tab.rows : [['']]).map((r) => {
           const copy = [...r];
           while (copy.length < colCount) copy.push('');
@@ -256,9 +270,17 @@
       const imgs: string[] = [];
       const mediaFiles = Object.keys(zip.files).filter((k) => /^word\/media\/.+\.(png|jpe?g|gif|webp)$/i.test(k));
       for (const mk of mediaFiles.slice(0, 30)) {
+        if (isDestroyed) {
+          clearBlobUrls();
+          return;
+        }
         const f = zip.file(mk);
         if (f) {
           const b = await f.async('blob');
+          if (isDestroyed) {
+            clearBlobUrls();
+            return;
+          }
           imgs.push(registerBlobUrl(b));
         }
       }
@@ -625,9 +647,34 @@
           const hadText = tNodes.some((t) => (t.textContent || '').trim().length > 0);
           if (!hadText) continue;
           if (textIdx < sl.texts.length) {
-            tNodes[0].textContent = sl.texts[textIdx];
-            for (let k = 1; k < tNodes.length; k++) {
-              tNodes[k].textContent = '';
+            const lines = sl.texts[textIdx].split('\n');
+            const txBody = shape.getElementsByTagNameNS('*', 'txBody')[0];
+            const firstP = txBody?.getElementsByTagNameNS('*', 'p')[0];
+            if (lines.length > 1 && txBody && firstP) {
+              const aNs = firstP.namespaceURI || 'http://schemas.openxmlformats.org/drawingml/2006/main';
+              const existingPs = Array.from(txBody.getElementsByTagNameNS('*', 'p'));
+              for (let idx = 1; idx < existingPs.length; idx++) {
+                existingPs[idx].parentNode?.removeChild(existingPs[idx]);
+              }
+              const firstTNodes = Array.from(firstP.getElementsByTagNameNS('*', 't'));
+              if (firstTNodes.length > 0) {
+                firstTNodes[0].textContent = lines[0];
+                for (let k = 1; k < firstTNodes.length; k++) firstTNodes[k].textContent = '';
+              }
+              for (let li = 1; li < lines.length; li++) {
+                const newP = xmlDoc.createElementNS(aNs, 'a:p');
+                const newR = xmlDoc.createElementNS(aNs, 'a:r');
+                const newT = xmlDoc.createElementNS(aNs, 'a:t');
+                newT.textContent = lines[li];
+                newR.appendChild(newT);
+                newP.appendChild(newR);
+                txBody.appendChild(newP);
+              }
+            } else {
+              tNodes[0].textContent = sl.texts[textIdx];
+              for (let k = 1; k < tNodes.length; k++) {
+                tNodes[k].textContent = '';
+              }
             }
           }
           textIdx++;
@@ -832,7 +879,6 @@
   async function renderPdfPages(zoomMode: 'fit' | number) {
     if (!pdfDoc || !pdfContainerEl) return;
     const gen = ++pdfRenderGen;
-    pdfRendering = true;
     try {
       await tick();
       if (gen !== pdfRenderGen || !pdfContainerEl) return;
@@ -889,8 +935,6 @@
       if (gen === pdfRenderGen) {
         error = appStore.err(e instanceof Error ? e.message : appStore.t('office.pdfRenderFail'));
       }
-    } finally {
-      if (gen === pdfRenderGen) pdfRendering = false;
     }
   }
 
@@ -1099,9 +1143,6 @@
           <div class="pointer-events-none fixed right-3 bottom-4 z-20 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-medium text-white tabular-nums backdrop-blur-md sm:hidden">
             {pdfCurrentPage} / {pdfPageCount}
           </div>
-        {/if}
-        {#if pdfRendering && pdfPageCount === 0}
-          <div class="pointer-events-none fixed inset-0 z-10 flex items-center justify-center"><ActivitySpinner class="h-7 w-7 opacity-75" label={appStore.t('app.loading')} /></div>
         {/if}
         <div bind:this={pdfContainerEl} class="k-view-enter mx-auto flex w-fit min-w-full flex-col gap-3 sm:gap-4"></div>
       </div>

@@ -473,7 +473,10 @@
     <div class="glass-float k-anim-rise pointer-events-auto flex h-10 max-w-full items-center rounded-full pl-2.5 text-xs {activeCount === 0 ? 'pr-1.5' : 'pr-3'}">
       <button
         type="button"
-        onclick={() => (appStore.taskSheetOpen = true)}
+        onclick={() => {
+          appStore.pushNavLayer('task-sheet');
+          appStore.taskSheetOpen = true;
+        }}
         class="k-tap flex min-w-0 items-center gap-2 py-1 text-left"
         aria-label={appStore.t('job.centerTitle')}
       >
@@ -744,17 +747,17 @@
         <button
           type="button"
           onclick={() => uploadStore.resolveConflict('skip')}
-          class="k-pill k-tap h-9 rounded-full bg-black/6 px-3 font-medium dark:bg-white/10"
+          class="k-pill k-tap h-9 min-w-0 truncate rounded-full bg-black/6 px-2 font-medium dark:bg-white/10"
         >{appStore.t('upload.skip')}</button>
         <button
           type="button"
           onclick={() => uploadStore.resolveConflict('rename')}
-          class="k-pill k-tap h-9 rounded-full bg-black/10 px-3 font-medium dark:bg-white/15"
+          class="k-pill k-tap h-9 min-w-0 truncate rounded-full bg-black/10 px-2 font-medium dark:bg-white/15"
         >{appStore.t('upload.autoRename')}</button>
         <button
           type="button"
           onclick={() => uploadStore.resolveConflict('overwrite')}
-          class="k-pill k-tap h-9 rounded-full bg-[var(--accent)] px-3 font-medium text-white shadow"
+          class="k-pill k-tap h-9 min-w-0 truncate rounded-full bg-[var(--accent)] px-2 font-medium text-white shadow"
         >{appStore.t('upload.overwrite')}</button>
       </div>
     </div>

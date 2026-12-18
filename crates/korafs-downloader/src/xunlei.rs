@@ -336,13 +336,13 @@ impl XunleiClient {
         }
     }
 
-    /// 递归解析（或按需创建）迅雷下载目录对应的 parent_folder_id
+    /// 递归解析（或按需创建）迅雷下载目录对应的 parent_folder_id；若指定隔离目录无法映射到迅雷根之下则严格 fail-closed
     async fn resolve_parent_folder_id(
         &self,
         pan_auth: Option<&str>,
         device_id: &str,
         save_path: Option<&str>,
-    ) -> Option<String> {
+    ) -> Result<String, AppError> {
         let tok_qs = pan_auth
             .map(|t| format!("&pan_auth={}&device_space=", url_encode(t)))
             .unwrap_or_default();
@@ -356,34 +356,44 @@ impl XunleiClient {
             filters,
             tok_qs
         );
-        let resp = self.apply_auth(self.client.get(&root_url), pan_auth).send().await.ok()?;
+        let resp = self
+            .apply_auth(self.client.get(&root_url), pan_auth)
+            .send()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("获取迅雷下载目录失败: {e}")))?;
         if !resp.status().is_success() {
-            return None;
+            return Err(AppError::BadRequest(format!(
+                "获取迅雷下载目录失败 (HTTP {})",
+                resp.status().as_u16()
+            )));
         }
-        let val = resp.json::<Value>().await.ok()?;
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("解析迅雷下载目录响应失败: {e}")))?;
         let mut parent_id = val["files"]
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|f| f["id"].as_str())
-            .map(String::from)?;
+            .map(String::from)
+            .ok_or_else(|| AppError::BadRequest("未找到迅雷默认存储目录".into()))?;
 
-        // 计算相对于默认保存目录的子目录路径
-        let rel_sub = save_path
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|sp| {
-                let def = self.cfg.save_path.trim().trim_end_matches('/');
-                let sp_clean = sp.trim_end_matches('/');
-                if !def.is_empty() && sp_clean == def {
-                    None
-                } else if !def.is_empty() && sp_clean.starts_with(&format!("{def}/")) {
-                    Some(sp_clean[def.len() + 1..].to_string())
-                } else if !sp_clean.starts_with('/') {
-                    Some(sp_clean.to_string())
-                } else {
-                    None
-                }
-            });
+        // 计算相对于默认保存目录的子目录路径（绝对路径若不在迅雷挂载根内，严禁静默回落全局根目录）
+        let rel_sub: Option<String> = if let Some(sp) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let def = self.cfg.save_path.trim().trim_end_matches('/');
+            let sp_clean = sp.trim_end_matches('/');
+            if !def.is_empty() && sp_clean == def {
+                None
+            } else if !def.is_empty() && sp_clean.starts_with(&format!("{def}/")) {
+                Some(sp_clean[def.len() + 1..].to_string())
+            } else if !sp_clean.starts_with('/') {
+                Some(sp_clean.to_string())
+            } else {
+                return Err(AppError::Forbidden("迅雷下载目录超出其允许的存储根范围".into()));
+            }
+        } else {
+            None
+        };
 
         if let Some(sub) = rel_sub {
             for seg in sub.split('/').map(str::trim).filter(|s| !s.is_empty() && *s != "." && *s != "..") {
@@ -426,17 +436,30 @@ impl XunleiClient {
                         "space": device_id,
                         "kind": "drive#folder"
                     });
-                    if let Ok(cr) = self.apply_auth(self.client.post(&create_url).json(&create_body), pan_auth).send().await
-                        && cr.status().is_success()
-                        && let Ok(cv) = cr.json::<Value>().await
-                        && let Some(new_id) = cv["file"]["id"].as_str().or_else(|| cv["id"].as_str())
-                    {
-                        parent_id = new_id.to_string();
+                    let cr = self
+                        .apply_auth(self.client.post(&create_url).json(&create_body), pan_auth)
+                        .send()
+                        .await
+                        .map_err(|e| AppError::BadRequest(format!("创建迅雷子目录失败: {e}")))?;
+                    if !cr.status().is_success() {
+                        return Err(AppError::BadRequest(format!(
+                            "无法创建迅雷目标子目录 '{seg}' (HTTP {})",
+                            cr.status().as_u16()
+                        )));
                     }
+                    let cv = cr
+                        .json::<Value>()
+                        .await
+                        .map_err(|e| AppError::BadRequest(format!("解析迅雷子目录响应失败: {e}")))?;
+                    let new_id = cv["file"]["id"]
+                        .as_str()
+                        .or_else(|| cv["id"].as_str())
+                        .ok_or_else(|| AppError::BadRequest(format!("创建迅雷子目录 '{seg}' 未返回目录 ID")))?;
+                    parent_id = new_id.to_string();
                 }
             }
         }
-        Some(parent_id)
+        Ok(parent_id)
     }
 
     /// 调用迅雷官方 resource/list 接口解析链接（支持 magnet / thunder / ed2k / http(s) / ftp）
@@ -1159,10 +1182,21 @@ impl XunleiClient {
         let tok_ref = pan_auth.as_deref();
         let download_dir = self.get_download_dir(tok_ref).await;
         let device_id = self.get_device_id(tok_ref).await.unwrap_or_default();
+        let has_scoped_save = save_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sp| {
+                let def = self.cfg.save_path.trim().trim_end_matches('/');
+                sp.trim_end_matches('/') != def
+            });
         let parent_folder_id = if !device_id.is_empty() {
-            self.resolve_parent_folder_id(tok_ref, &device_id, save_path)
-                .await
-                .unwrap_or_default()
+            match self.resolve_parent_folder_id(tok_ref, &device_id, save_path).await {
+                Ok(id) => id,
+                Err(e) if has_scoped_save => return Err(e),
+                Err(_) => String::new(),
+            }
+        } else if has_scoped_save {
+            return Err(AppError::Forbidden("迅雷设备未就绪，无法解析指定隔离目录".into()));
         } else {
             String::new()
         };
@@ -1545,25 +1579,27 @@ impl XunleiClient {
             let mut ok = 0usize;
             let mut failed = 0usize;
             for (sp, group_ids) in groups {
-                let mut url = format!(
-                    "{}/drive/v1/tasks?space={}",
-                    self.pan_api_base(),
-                    url_encode(&sp)
-                );
-                for gid in &group_ids {
-                    url.push_str("&task_ids=");
-                    url.push_str(&url_encode(gid));
-                }
-                if !tok_qs.is_empty() {
-                    url.push('&');
-                    url.push_str(&tok_qs);
-                }
-                match self.apply_auth(self.client.delete(&url), tok_ref).send().await {
-                    Ok(resp) if resp.status().is_success() || matches!(resp.status().as_u16(), 404 | 409) => {
-                        ok += group_ids.len();
+                for chunk in group_ids.chunks(50) {
+                    let mut url = format!(
+                        "{}/drive/v1/tasks?space={}",
+                        self.pan_api_base(),
+                        url_encode(&sp)
+                    );
+                    for gid in chunk {
+                        url.push_str("&task_ids=");
+                        url.push_str(&url_encode(gid));
                     }
-                    _ => {
-                        failed += group_ids.len();
+                    if !tok_qs.is_empty() {
+                        url.push('&');
+                        url.push_str(&tok_qs);
+                    }
+                    match self.apply_auth(self.client.delete(&url), tok_ref).send().await {
+                        Ok(resp) if resp.status().is_success() || matches!(resp.status().as_u16(), 404 | 409) => {
+                            ok += chunk.len();
+                        }
+                        _ => {
+                            failed += chunk.len();
+                        }
                     }
                 }
             }
@@ -2063,7 +2099,7 @@ pub(crate) fn parse_torrent_metadata(bytes: &[u8], fallback_name: &str) -> Resul
     }
 
     let total_size = if !files.is_empty() {
-        files.iter().map(|f| f.size).sum()
+        files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size))
     } else {
         files.push(InspectFile {
             index: 0,

@@ -18,6 +18,13 @@ pub(crate) struct WatcherHandle {
     pub rx: mpsc::Receiver<FsChangeEvent>,
     /// 当非 Linux、挂载点为网络/FUSE 文件系统，或目录数超过 inotify 监听上限时，启用静默窗口兜底
     pub needs_disk_fallback: bool,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for WatcherHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -44,7 +51,11 @@ pub(crate) fn start_mount_watcher(
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if fd < 0 {
         tracing::warn!("inotify_init1 failed, falling back to quiet-window disk watcher");
-        return WatcherHandle { rx, needs_disk_fallback: true };
+        return WatcherHandle {
+            rx,
+            needs_disk_fallback: true,
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
     }
 
     let mut wd_to_path: HashMap<i32, PathBuf> = HashMap::new();
@@ -79,6 +90,8 @@ pub(crate) fn start_mount_watcher(
         needs_fallback
     );
 
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
     let spawn_res = std::thread::Builder::new()
         .name("korafs-inotify".into())
         .spawn(move || {
@@ -87,6 +100,25 @@ pub(crate) fn start_mount_watcher(
             let mut overflow_notified = false;
 
             loop {
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) || tx.is_closed() {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = unsafe { libc::poll(&mut pfd, 1, 500) };
+                if pr == 0 {
+                    continue;
+                }
+                if pr < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n <= 0 {
                     let err = std::io::Error::last_os_error();
@@ -230,6 +262,7 @@ pub(crate) fn start_mount_watcher(
     WatcherHandle {
         rx,
         needs_disk_fallback: needs_fallback,
+        stop,
     }
 }
 
@@ -243,6 +276,7 @@ pub(crate) fn start_mount_watcher(
     WatcherHandle {
         rx,
         needs_disk_fallback: true,
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
 }
 

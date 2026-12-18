@@ -108,6 +108,9 @@ pub async fn direct_upload(
     if mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
+    if clean_rel.is_empty() {
+        return Err(AppError::BadRequest("上传目标必须是有效文件路径".into()));
+    }
 
     let mut overwritten = false;
     if dst_full.exists() {
@@ -132,6 +135,9 @@ pub async fn direct_upload(
                 return Err(AppError::Conflict("FILE_EXISTS".into()));
             }
         }
+    }
+    if dst_full.is_dir() {
+        return Err(AppError::BadRequest("上传目标必须是有效文件路径".into()));
     }
 
     let size = body.len();
@@ -158,7 +164,7 @@ pub async fn direct_upload(
     core.emit_fs_change(&dst_full);
     if overwritten {
         korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &dst_full).await;
-        crate::stream::purge_shares_for_path(&core.db, &q.mount, &clean_rel, &user.root_dir).await;
+        crate::stream::purge_shares_for_path(&core.db, &mount.name, &clean_rel, &user.root_dir).await;
     }
 
     Ok(Json(serde_json::json!({
@@ -547,6 +553,9 @@ pub async fn save_raw_binary(
     if mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
+    if clean_rel.is_empty() || dst_full.is_dir() {
+        return Err(AppError::BadRequest("保存目标必须是有效文件路径".into()));
+    }
     if let Some(parent) = dst_full.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -561,7 +570,7 @@ pub async fn save_raw_binary(
     }
     crate::ops::invalidate_dir_cache_for(&dst_full);
     core.emit_fs_change(&dst_full);
-    crate::stream::purge_shares_for_path(&core.db, &q.mount, &clean_rel, &user.root_dir).await;
+    crate::stream::purge_shares_for_path(&core.db, &mount.name, &clean_rel, &user.root_dir).await;
     korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &dst_full).await;
     let meta = tokio::fs::metadata(&dst_full).await?;
     if meta.len() != body.len() as u64 {

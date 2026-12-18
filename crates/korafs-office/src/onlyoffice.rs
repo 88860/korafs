@@ -223,6 +223,12 @@ pub async fn office_callback(
         if resp.status().is_redirection() {
             return Err(AppError::Forbidden("回调下载地址不允许重定向".into()));
         }
+        if !resp.status().is_success() {
+            return Err(AppError::BadRequest(format!(
+                "文档服务器回调下载失败 (HTTP {})",
+                resp.status().as_u16()
+            )));
+        }
         if resp.content_length().is_some_and(|n| n > MAX_OFFICE_BYTES as u64) {
             return Err(AppError::BadRequest("文档体积超过 128MB 回调限制".into()));
         }

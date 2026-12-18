@@ -364,6 +364,7 @@ pub(crate) async fn update_settings(
         korafs_fs::ops::invalidate_dir_cache_for(&dir_path);
         core.mounts.set_root(dir_path);
         cfg.mounts = core.mounts.list_mounts();
+        let _ = core.fs_events.send("*".to_string());
     }
 
     if let Some(ui) = req.ui {

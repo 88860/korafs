@@ -79,7 +79,7 @@
       use:portal
       onclick={(e) => e.stopPropagation()}
       style="top: {menuPos.top}px; right: {menuPos.right}px;"
-      class="glass-float k-anim-menu fixed z-[65] w-48 divide-y divide-[var(--border-subtle)] overflow-hidden rounded-lg text-[13px]"
+      class="glass-float k-anim-menu fixed z-[65] max-h-[calc(100dvh-64px)] w-48 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-lg text-[13px]"
     >
       {@render children(close)}
     </div>

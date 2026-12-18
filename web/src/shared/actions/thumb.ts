@@ -54,15 +54,19 @@ function setCached(url: string, blobUrl: string) {
     const old = blobCache.get(url)!;
     if (old !== blobUrl && !isBlobUrlInUse(old)) URL.revokeObjectURL(old);
     blobCache.delete(url);
-  } else if (blobCache.size >= MAX_CACHE) {
-    // 优先驱逐当前不在 DOM 中展示的最老缓存，避免大目录超过 512 项时吊销可视区缩略图
+  }
+  while (blobCache.size >= MAX_CACHE) {
+    // 优先驱逐当前不在 DOM 中展示的最老缓存，并在离开超大目录后持续回收至上限以内
+    let evicted = false;
     for (const [k, v] of blobCache.entries()) {
       if (!isBlobUrlInUse(v)) {
         URL.revokeObjectURL(v);
         blobCache.delete(k);
+        evicted = true;
         break;
       }
     }
+    if (!evicted) break;
   }
   blobCache.set(url, blobUrl);
 }
@@ -461,9 +465,15 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
   };
 }
 
+let canAutoResumeOnVisible: () => boolean = () => true;
+
+export function setThumbVisibilityGuard(fn: () => boolean) {
+  canAutoResumeOnVisible = fn;
+}
+
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'visible' && canAutoResumeOnVisible()) {
       resumePendingThumbs(true);
     }
   });

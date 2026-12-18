@@ -100,7 +100,7 @@ fn default_accent_color() -> String { "#0a84ff".into() }
 fn default_glass_opacity() -> u8 { 72 }
 fn default_icon_pack() -> String { "folded".into() }
 fn default_login_subtitle() -> String { String::new() }
-fn default_login_button() -> String { "登录".into() }
+fn default_login_button() -> String { String::new() }
 
 impl Default for UiConfig {
     fn default() -> Self {

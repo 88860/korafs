@@ -1,12 +1,12 @@
 use super::access::{
-    path_within_root, resolve_user_save_path, sanitize_single_segment, strip_root_display,
-    user_effective_root, verify_task_access,
+    is_user_meta_stage_path, path_accessible_for_user, resolve_user_save_path,
+    sanitize_single_segment, strip_root_display, user_effective_root, verify_task_access,
 };
 use super::naming::{
     append_engine_suffix, append_engine_suffix_for_dir, append_engine_suffix_for_file,
-    decode_percent, extract_candidate_name, extract_infohash,
-    has_cross_engine_conflict, has_engine_suffix, is_public_probe_url, normalize_download_url,
-    pick_best_engine_for_url, resolve_collision_rename, shared_probe_client,
+    decode_percent, extract_candidate_name, extract_infohash, has_cross_engine_conflict,
+    has_engine_suffix, is_public_probe_url, normalize_download_url, pick_best_engine_for_url,
+    resolve_collision_rename, shared_probe_client, validate_download_url_for_user,
 };
 use super::DownloaderHub;
 use crate::model::DownloadTask;
@@ -129,6 +129,7 @@ pub async fn add_task(
         return Err(AppError::Forbidden("只读账号无权使用离线下载".into()));
     }
     let url = normalize_download_url(&req.url);
+    validate_download_url_for_user(&url, user.is_admin()).await?;
     let mut save_path = resolve_user_save_path(&core, &user, req.save_path.as_deref())?;
     let root_fallback = core
         .mounts
@@ -233,6 +234,9 @@ pub async fn batch_add_tasks(
     let normalized: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
     if normalized.is_empty() {
         return Err(AppError::BadRequest("未检测到有效下载链接".into()));
+    }
+    for u in &normalized {
+        validate_download_url_for_user(u, user.is_admin()).await?;
     }
     let save_path = resolve_user_save_path(&core, &user, req.save_path.as_deref())?;
     if hub.enabled_engines().is_empty() {
@@ -342,28 +346,33 @@ pub async fn batch_control_tasks(
         return Err(AppError::Forbidden("只读账号无权使用离线下载".into()));
     }
     let user_root = user_effective_root(&core, &user);
+    let allow_hidden = user.can_access_hidden();
+    let task_allowed = |save_path: &str, root: &std::path::Path| {
+        let p = std::path::Path::new(save_path);
+        path_accessible_for_user(p, root, allow_hidden) || is_user_meta_stage_path(p, root, allow_hidden)
+    };
     let allowed_qb: Option<std::collections::HashSet<String>> = if let Some(ref root) = user_root {
         let list = if let Ok(qb) = hub.qb() { qb.list().await.unwrap_or_default() } else { Vec::new() };
-        Some(list.into_iter().filter(|t| path_within_root(std::path::Path::new(&t.save_path), root)).map(|t| t.id).collect())
+        Some(list.into_iter().filter(|t| task_allowed(&t.save_path, root)).map(|t| t.id).collect())
     } else {
         None
     };
     let allowed_a2: Option<std::collections::HashSet<String>> = if let Some(ref root) = user_root {
         let list = if let Ok(a2) = hub.aria2() { a2.list().await.unwrap_or_default() } else { Vec::new() };
-        Some(list.into_iter().filter(|t| path_within_root(std::path::Path::new(&t.save_path), root)).map(|t| t.id).collect())
+        Some(list.into_iter().filter(|t| task_allowed(&t.save_path, root)).map(|t| t.id).collect())
     } else {
         None
     };
 
     let allowed_tr: Option<std::collections::HashSet<String>> = if let Some(ref root) = user_root {
         let list = if let Ok(tr) = hub.transmission() { tr.list().await.unwrap_or_default() } else { Vec::new() };
-        Some(list.into_iter().filter(|t| path_within_root(std::path::Path::new(&t.save_path), root)).map(|t| t.id).collect())
+        Some(list.into_iter().filter(|t| task_allowed(&t.save_path, root)).map(|t| t.id).collect())
     } else {
         None
     };
     let allowed_xl: Option<std::collections::HashSet<String>> = if let Some(ref root) = user_root {
         let list = if let Ok(xl) = hub.xunlei() { xl.list().await.unwrap_or_default() } else { Vec::new() };
-        Some(list.into_iter().filter(|t| path_within_root(std::path::Path::new(&t.save_path), root)).map(|t| t.id).collect())
+        Some(list.into_iter().filter(|t| task_allowed(&t.save_path, root)).map(|t| t.id).collect())
     } else {
         None
     };
@@ -491,6 +500,7 @@ pub async fn inspect_link(
         return Err(AppError::Forbidden("只读账号无权使用离线下载".into()));
     }
     let url = normalize_download_url(&req.url);
+    validate_download_url_for_user(&url, user.is_admin()).await?;
     let is_magnet = url.len() >= 7 && url[..7].eq_ignore_ascii_case("magnet:");
     let save_dir_check = resolve_user_save_path(&core, &user, None)?.unwrap_or_default();
     let mag_hash = extract_infohash(&url);

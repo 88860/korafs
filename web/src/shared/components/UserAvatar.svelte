@@ -17,8 +17,7 @@
           ? 'h-7 w-7 rounded-full'
           : 'h-9 w-9 rounded-full'
   );
-  const iconSize = $derived(size === 'lg' ? 26 : size === 'xs' ? 14 : size === 'sm' ? 16 : 20);
-  const iconUrl = $derived(isAdmin ? '/icons/avatar-admin.png' : '/icons/avatar-user.png');
+  const iconSize = $derived(size === 'lg' ? 28 : size === 'xs' ? 15 : size === 'sm' ? 17 : 21);
 </script>
 
 <div
@@ -29,23 +28,38 @@
   aria-label={isAdmin ? appStore.t('common.admin') : appStore.t('common.member')}
   data-role-avatar={isAdmin ? 'admin' : 'user'}
 >
-  <span
-    class="avatar-role-mask block shrink-0 select-none pointer-events-none"
-    style="width: {iconSize}px; height: {iconSize}px; --avatar-mask: url('{iconUrl}');"
-    aria-hidden="true"
-  ></span>
+  {#if isAdmin}
+    <svg
+      viewBox="0 0 24 24"
+      width={iconSize}
+      height={iconSize}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class="block shrink-0 select-none pointer-events-none"
+      aria-hidden="true"
+    >
+      <path d="M8.7 6.35 9.5 3.65 12 5.25 14.5 3.65 15.3 6.35Z" />
+      <circle cx="12" cy="10.4" r="2.85" />
+      <path d="M5.9 20.15c0-2.85 2.75-4.7 6.1-4.7s6.1 1.85 6.1 4.7" />
+    </svg>
+  {:else}
+    <svg
+      viewBox="0 0 24 24"
+      width={iconSize}
+      height={iconSize}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class="block shrink-0 select-none pointer-events-none"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="8.45" r="3.4" />
+      <path d="M5.75 18.95c0-3.1 2.8-5.15 6.25-5.15s6.25 2.05 6.25 5.15" />
+    </svg>
+  {/if}
 </div>
-
-<style>
-  .avatar-role-mask {
-    background-color: currentColor;
-    -webkit-mask-image: var(--avatar-mask);
-    mask-image: var(--avatar-mask);
-    -webkit-mask-size: contain;
-    mask-size: contain;
-    -webkit-mask-repeat: no-repeat;
-    mask-repeat: no-repeat;
-    -webkit-mask-position: center;
-    mask-position: center;
-  }
-</style>

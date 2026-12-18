@@ -29,17 +29,9 @@ fn check_link_rate_limit(
         &core.config.server.trusted_proxies,
     );
     let now = chrono::Utc::now().timestamp();
-    if core.link_limiter.len() > 2048 {
-        core.link_limiter.retain(|_, (_, since)| now - *since < 60);
-    }
-    let mut entry = core.link_limiter.entry(ip).or_insert((0, now));
-    if now - entry.1 >= 60 {
-        *entry = (1, now);
-    } else {
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 > 240 {
-            return Err(AppError::TooManyRequests("请求过于频繁".into()));
-        }
+    let (count, _) = korafs_core::context::record_bounded_rate_limit(&core.link_limiter, &ip, now, 60, 16_384);
+    if count > 240 {
+        return Err(AppError::TooManyRequests("请求过于频繁".into()));
     }
     Ok(())
 }
@@ -216,7 +208,7 @@ pub async fn create_share(
     .await?;
 
     let token = if let Some(tok) = existing_token {
-        sqlx::query("UPDATE shares SET expires_at = ?1, max_downloads = ?2 WHERE token = ?3 AND created_by = ?4")
+        sqlx::query("UPDATE shares SET expires_at = ?1, max_downloads = ?2, download_count = 0 WHERE token = ?3 AND created_by = ?4")
             .bind(exp_opt)
             .bind(req.max_downloads)
             .bind(&tok)
@@ -596,7 +588,7 @@ pub async fn download_shared(
         return Err(AppError::Forbidden("分享链接无效或已过期".into()));
     }
     let now = chrono::Utc::now().timestamp();
-    let row = sqlx::query("SELECT mount, rel_path, expires_at, max_downloads, download_count FROM shares WHERE token = ?1")
+    let row = sqlx::query("SELECT mount, rel_path, expires_at, max_downloads, download_count, created_by FROM shares WHERE token = ?1")
         .bind(&token)
         .fetch_optional(&core.db)
         .await?
@@ -615,15 +607,46 @@ pub async fn download_shared(
 
     let mount_name: String = row.get("mount");
     let rel_path: String = row.get("rel_path");
+    let created_by: i64 = row.get("created_by");
+    let creator_can_hidden = sqlx::query("SELECT role, allow_hidden FROM users WHERE id = ?1")
+        .bind(created_by)
+        .fetch_optional(&core.db)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| {
+            let role: String = r.get("role");
+            let ah: i64 = r.get("allow_hidden");
+            role == "admin" || ah != 0
+        })
+        .unwrap_or(false);
+
     if let Some(limit) = row.get::<Option<i64>, _>("max_downloads")
         && row.get::<i64, _>("download_count") >= limit
     {
         return Err(AppError::Forbidden("分享下载次数已达上限".into()));
     }
 
+    let (eff_mount, user_root) = if let Some(dir) = mount_name.strip_prefix("dir:") {
+        ("root", dir)
+    } else {
+        (mount_name.as_str(), "")
+    };
+
+    if !creator_can_hidden {
+        let has_hidden = if let Some(multi) = decode_multi_paths(&rel_path) {
+            multi.iter().any(|p| korafs_core::sandbox::has_hidden_segment(p))
+        } else {
+            korafs_core::sandbox::has_hidden_segment(&rel_path)
+        };
+        if has_hidden {
+            return Err(AppError::Forbidden("分享包含隐藏文件且创建者权限已变更".into()));
+        }
+    }
+
     if method == Method::GET {
         let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        // 仅忽略纯探测性质的 1 字节 Range=bytes=0-0；任意实质下载请求（含 bytes=1- 等分段续传）均受 60s IP 去重保护并计入次数
+        // 仅忽略纯探测性质的 1 字节 Range=bytes=0-0；任意实质下载请求（含 bytes=1- 等分段续传）均受 60s IP 去重保护并原子计入次数
         if range_hdr.trim() != "bytes=0-0" {
             let ip = extract_client_ip_with_peer(
                 &headers,
@@ -633,28 +656,31 @@ pub async fn download_shared(
             let key = (token.clone(), ip);
             if core.dl_dedup.len() > 2048 {
                 core.dl_dedup.retain(|_, last| now - *last <= 60);
+                if core.dl_dedup.len() > 16_384 {
+                    core.dl_dedup.clear();
+                }
             }
             if core.dl_dedup.get(&key).map(|last| now - *last > 60).unwrap_or(true) {
+                let res = sqlx::query(
+                    "UPDATE shares SET download_count = download_count + 1 WHERE token = ?1 AND (max_downloads IS NULL OR download_count < max_downloads)",
+                )
+                .bind(&token)
+                .execute(&core.db)
+                .await?;
+                if res.rows_affected() == 0 {
+                    return Err(AppError::Forbidden("分享下载次数已达上限".into()));
+                }
                 core.dl_dedup.insert(key, now);
-                let _ = sqlx::query("UPDATE shares SET download_count = download_count + 1 WHERE token = ?1")
-                    .bind(&token)
-                    .execute(&core.db)
-                    .await;
             }
         }
     }
 
-    let (eff_mount, user_root) = if let Some(dir) = mount_name.strip_prefix("dir:") {
-        ("root", dir)
-    } else {
-        (mount_name.as_str(), "")
-    };
     let use_safe_name = q.safe_name == "1" || q.safe_name.eq_ignore_ascii_case("true");
     let is_thunder_dl = q.dl.eq_ignore_ascii_case("thunder");
     let mut resp = if let Some(multi_paths) = decode_multi_paths(&rel_path) {
         let mut entries = Vec::with_capacity(multi_paths.len());
         for mp in &multi_paths {
-            if let Ok((_, full, _)) = core.mounts.resolve_for_user(eff_mount, mp, user_root, true, true)
+            if let Ok((_, full, _)) = core.mounts.resolve_for_user(eff_mount, mp, user_root, true, creator_can_hidden)
                 && full.exists()
             {
                 let label = full
@@ -677,7 +703,7 @@ pub async fn download_shared(
         };
         stream_multi_zip(entries, zip_name, false, method, &headers).await?
     } else {
-        let (_, full, _) = core.mounts.resolve_for_user(eff_mount, &rel_path, user_root, true, true)?;
+        let (_, full, _) = core.mounts.resolve_for_user(eff_mount, &rel_path, user_root, true, creator_can_hidden)?;
         if !full.exists() {
             let _ = sqlx::query("DELETE FROM shares WHERE token = ?1").bind(&token).execute(&core.db).await;
             return Err(AppError::NotFound("分享文件已不存在，链接已自动移除".into()));
@@ -692,7 +718,7 @@ pub async fn download_shared(
             let zip_name = if use_safe_name { slug_name.clone() } else { format!("{dir_label}.zip") };
             stream_directory_zip(full, dir_label, zip_name, false, method, &headers).await?
         } else {
-            serve_file_optimal_for_user(&core, eff_mount, &rel_path, user_root, true, true, method, &headers, true).await?
+            serve_file_optimal_for_user(&core, eff_mount, &rel_path, user_root, true, creator_can_hidden, method, &headers, true).await?
         }
     };
     if is_thunder_dl {
@@ -764,12 +790,12 @@ fn stream_zip_plan(
             .body(Body::empty())
             .map_err(|e| AppError::Internal(e.to_string()));
     }
-    // 防止超大流式 ZIP 被极小尾部 Range（如 bytes=-1024）放大为全盘 CRC32 重算 DoS：按 RFC 9110 回退完整 200 流
+    // 防止超大流式 ZIP 被尾部 Range（如 bytes=-1024 / bytes=-65537）放大为全盘 CRC32 重算 DoS：按 RFC 9110 回退完整 200 流
     if is_partial
-        && total_zip > 512 * 1024 * 1024
+        && total_zip > 64 * 1024 * 1024
         && start > 0
         && end >= plan.cd_offset
-        && end.saturating_sub(start) < 64 * 1024
+        && end.saturating_sub(start) < total_zip / 2
     {
         start = 0;
         end = total_zip.saturating_sub(1);

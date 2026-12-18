@@ -15,44 +15,46 @@ pub fn user_effective_root(core: &CoreState, user: &AuthUser) -> Option<std::pat
     Some(std::fs::canonicalize(&raw).unwrap_or(raw))
 }
 
-pub fn path_within_root(path: &std::path::Path, root: &std::path::Path) -> bool {
+fn canonicalize_deepest(path: &std::path::Path) -> Option<std::path::PathBuf> {
     if path.as_os_str().is_empty() {
-        return false;
+        return None;
     }
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return false;
+        return None;
     }
+    if path.exists() {
+        return std::fs::canonicalize(path).ok();
+    }
+    let mut cursor = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let parent = cursor.parent()?;
+        cursor = parent;
+    }
+    let mut rebuilt = std::fs::canonicalize(cursor).ok()?;
+    for seg in tail.into_iter().rev() {
+        rebuilt.push(seg);
+    }
+    Some(rebuilt)
+}
+
+pub fn path_within_root(path: &std::path::Path, root: &std::path::Path) -> bool {
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let check_path = if path.exists() {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        let mut cursor = path;
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        while !cursor.exists() {
-            if let Some(name) = cursor.file_name() {
-                tail.push(name.to_os_string());
-            }
-            let Some(parent) = cursor.parent() else {
-                return false;
-            };
-            cursor = parent;
-        }
-        let mut rebuilt = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
-        for seg in tail.into_iter().rev() {
-            rebuilt.push(seg);
-        }
-        rebuilt
+    let Some(check_path) = canonicalize_deepest(path) else {
+        return false;
     };
     check_path.starts_with(&root_canon)
 }
 
 /// 除沙箱目录包含校验外，额外拦截系统保留段（.git/.env/.korafs_*）以及无隐藏权限用户的隐藏目录任务
 pub fn path_accessible_for_user(path: &std::path::Path, root: &std::path::Path, allow_hidden: bool) -> bool {
-    if !path_within_root(path, root) {
-        return false;
-    }
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let p_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(p_canon) = canonicalize_deepest(path) else {
+        return false;
+    };
     let Ok(rel) = p_canon.strip_prefix(&root_canon) else {
         return false;
     };
@@ -70,9 +72,26 @@ pub fn path_accessible_for_user(path: &std::path::Path, root: &std::path::Path, 
     true
 }
 
+/// 判断路径是否为归属当前用户可访问目录下的 `.korafs-meta/<stage_dir>` 选片暂存目录
+pub fn is_user_meta_stage_path(path: &std::path::Path, root: &std::path::Path, allow_hidden: bool) -> bool {
+    let Some(p_canon) = canonicalize_deepest(path) else {
+        return false;
+    };
+    let Some(meta_parent) = p_canon.parent() else {
+        return false;
+    };
+    if meta_parent.file_name().and_then(|n| n.to_str()) != Some(".korafs-meta") {
+        return false;
+    }
+    let Some(base_dir) = meta_parent.parent() else {
+        return false;
+    };
+    path_accessible_for_user(base_dir, root, allow_hidden)
+}
+
 pub(super) fn strip_root_display(path: &std::path::Path, root: &std::path::Path) -> String {
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let p_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let p_canon = canonicalize_deepest(path).unwrap_or_else(|| path.to_path_buf());
     p_canon
         .strip_prefix(&root_canon)
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
@@ -100,22 +119,44 @@ pub async fn verify_task_access(
         .into_iter()
         .find(|t| t.id == id)
         .ok_or_else(|| AppError::Forbidden("无权访问权限目录之外的下载任务".into()))?;
-    if !path_accessible_for_user(std::path::Path::new(&matched.save_path), &root, user.can_access_hidden()) {
+    let sp = std::path::Path::new(&matched.save_path);
+    let allow_hidden = user.can_access_hidden();
+    if !path_accessible_for_user(sp, &root, allow_hidden) && !is_user_meta_stage_path(sp, &root, allow_hidden) {
         return Err(AppError::Forbidden("无权访问权限目录之外的下载任务".into()));
     }
     Ok(())
 }
 
+fn check_not_readonly_mount(core: &CoreState, target: &std::path::Path) -> Result<(), AppError> {
+    let Some(canon_target) = canonicalize_deepest(target) else {
+        return Ok(());
+    };
+    for m in core.mounts.list_mounts() {
+        if !m.readonly {
+            continue;
+        }
+        let m_canon = std::fs::canonicalize(&m.path).unwrap_or(m.path);
+        if canon_target.starts_with(&m_canon) {
+            return Err(AppError::Forbidden("目标存储目录为只读权限，禁止写入下载任务".into()));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn resolve_user_save_path(core: &CoreState, user: &AuthUser, requested: Option<&str>) -> Result<Option<String>, AppError> {
     let req_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
     let Some(root_canon) = user_effective_root(core, user) else {
+        if let Some(raw) = req_trimmed {
+            check_not_readonly_mount(core, std::path::Path::new(raw))?;
+        }
         return Ok(req_trimmed.map(String::from));
     };
     let Some(raw) = req_trimmed else {
+        check_not_readonly_mount(core, &root_canon)?;
         return Ok(Some(root_canon.to_string_lossy().into_owned()));
     };
     if raw == "/" || raw == "." {
+        check_not_readonly_mount(core, &root_canon)?;
         return Ok(Some(root_canon.to_string_lossy().into_owned()));
     }
     let raw_path = std::path::Path::new(raw);
@@ -130,7 +171,8 @@ pub(super) fn resolve_user_save_path(core: &CoreState, user: &AuthUser, requeste
     if !path_accessible_for_user(&candidate, &root_canon, user.can_access_hidden()) {
         return Err(AppError::Forbidden("无权将下载任务保存到权限目录之外或隐藏目录".into()));
     }
-    let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let resolved = canonicalize_deepest(&candidate).unwrap_or(candidate);
+    check_not_readonly_mount(core, &resolved)?;
     Ok(Some(resolved.to_string_lossy().into_owned()))
 }
 
@@ -180,24 +222,19 @@ fn is_strictly_inside_protected(target: &std::path::Path, roots: &[std::path::Pa
     if target.as_os_str().is_empty() || roots.is_empty() {
         return false;
     }
-    // 解析已有路径或最近已存在祖先的真实路径，防止通过软链接/.. 越界删除
-    let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| {
-        if let (Some(parent), Some(name)) = (target.parent(), target.file_name())
-            && let Ok(cp) = std::fs::canonicalize(parent)
-        {
-            return cp.join(name);
-        }
-        target.to_path_buf()
-    });
+    if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    // 严格按真实规范路径校验（绝不回退词法 starts_with），彻底封堵通过软链接或 .. 越界删除
+    let Some(resolved) = canonicalize_deepest(target) else {
+        return false;
+    };
     for root in roots {
         if target == root || resolved == *root || root.starts_with(target) || root.starts_with(&resolved) {
             return false;
         }
     }
-    roots.iter().any(|root| {
-        (target.starts_with(root) && target != root)
-            || (resolved.starts_with(root) && resolved != *root)
-    })
+    roots.iter().any(|root| resolved.starts_with(root) && resolved != *root)
 }
 
 /// 同步执行一次零残留清理：删除目标文件/目录、`.aria2`/`.!qB`/`.part` 临时控制文件，并逐级回收变空的任务父目录（绝不触碰受保护根目录）

@@ -166,6 +166,9 @@ impl Aria2Engine {
         let now_ms = chrono::Utc::now().timestamp_millis();
         if num_seeders > 0 || is_seeder {
             if let Ok(mut map) = self.seen_complete_map.lock() {
+                if map.len() > 4096 {
+                    map.clear();
+                }
                 map.insert(gid.to_string(), now_ms);
             }
             return Some(now_ms);
@@ -185,6 +188,9 @@ impl Aria2Engine {
                 .map(|d| d.as_millis() as i64);
             let ts = file_mtime.unwrap_or(now_ms);
             if let Ok(mut map) = self.seen_complete_map.lock() {
+                if map.len() > 4096 {
+                    map.clear();
+                }
                 map.insert(gid.to_string(), ts);
             }
             return Some(ts);
@@ -208,6 +214,9 @@ impl Aria2Engine {
         if !gid.is_empty()
             && let Ok(mut map) = self.created_at_map.lock()
         {
+            if map.len() > 4096 {
+                map.clear();
+            }
             map.insert(gid.to_string(), ts);
         }
         ts
@@ -735,17 +744,40 @@ impl Aria2Engine {
                 if d.is_empty() { None } else { Some(d) }
             });
         let stage_dir = dir.and_then(|d| crate::hub::make_meta_stage_dir(d, "a2"));
-        struct StageDirGuard {
+        struct Aria2TorrentGuard {
+            engine: Aria2Engine,
+            gid: Option<String>,
             dir: Option<std::path::PathBuf>,
+            armed: bool,
         }
-        impl Drop for StageDirGuard {
+        impl Drop for Aria2TorrentGuard {
             fn drop(&mut self) {
-                if let Some(ref sd) = self.dir {
-                    crate::hub::cleanup_meta_stage_dir(sd);
+                if !self.armed {
+                    return;
                 }
+                let engine = self.engine.clone();
+                let gid = self.gid.clone();
+                let dir = self.dir.clone();
+                tokio::spawn(async move {
+                    if let Some(ref g) = gid {
+                        let _ = engine.rpc("aria2.forceRemove", vec![json!(g)]).await;
+                        let _ = engine.rpc("aria2.removeDownloadResult", vec![json!(g)]).await;
+                        if let Ok(mut map) = engine.inspected_torrents.lock() {
+                            map.remove(g);
+                        }
+                    }
+                    if let Some(ref sd) = dir {
+                        crate::hub::cleanup_meta_stage_dir(sd);
+                    }
+                });
             }
         }
-        let mut stage_guard = StageDirGuard { dir: stage_dir.clone() };
+        let mut guard = Aria2TorrentGuard {
+            engine: self.clone(),
+            gid: None,
+            dir: stage_dir.clone(),
+            armed: true,
+        };
         if let Some(ref sd) = stage_dir {
             opts.insert("dir".into(), json!(sd.to_string_lossy()));
         } else if let Some(d) = dir {
@@ -760,9 +792,13 @@ impl Aria2Engine {
         if gid.is_empty() {
             return Err(AppError::BadRequest("aria2 无法解析该种子文件".into()));
         }
+        guard.gid = Some(gid.clone());
         self.record_created(&gid);
         if let Ok(mut map) = self.inspected_torrents.lock() {
-            map.insert(gid.clone(), (torrent_b64.to_string(), stage_guard.dir.take()));
+            if map.len() > 512 {
+                map.clear();
+            }
+            map.insert(gid.clone(), (torrent_b64.to_string(), stage_dir.clone()));
         }
         let st = self.rpc("aria2.tellStatus", vec![json!(&gid)]).await.unwrap_or(Value::Null);
         let dir_prefix = st["dir"].as_str().unwrap_or("").trim_end_matches('/');
@@ -792,10 +828,9 @@ impl Aria2Engine {
                     }
                 })
                 .collect();
+            guard.armed = false;
             return Ok((gid, title, files));
         }
-        let _ = self.rpc("aria2.forceRemove", vec![json!(&gid)]).await;
-        let _ = self.rpc("aria2.removeDownloadResult", vec![json!(&gid)]).await;
         Err(AppError::BadRequest("未能读取 aria2 种子文件列表".into()))
     }
 
@@ -923,18 +958,12 @@ impl Aria2Engine {
                 }
             }
         }
-        if let Some(ref dp) = dir_path {
-            if let Some(bt_name) = st["bittorrent"]["info"]["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
-            {
-                targets.push(dp.join(bt_name));
-            }
-            if let Some(ih) = st["infoHash"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                targets.push(dp.join(format!("{ih}.torrent")));
-                targets.push(dp.join(format!("{ih}.aria2")));
-            }
+        // 仅清理真实 files[*].path 与 infoHash 元数据控制文件，禁止按原始未改名 bittorrent.info.name 拼路径误删其他任务
+        if let Some(ref dp) = dir_path
+            && let Some(ih) = st["infoHash"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            targets.push(dp.join(format!("{ih}.torrent")));
+            targets.push(dp.join(format!("{ih}.aria2")));
         }
     }
 
@@ -1038,11 +1067,6 @@ impl Aria2Engine {
                     }
                     let has_bt = specs.iter().any(|(_, uris, _)| uris.iter().any(|u| Self::is_bt_uri(u)));
                     let tracker_str = if has_bt { self.sync_trackers().await } else { None };
-                    let rm_calls: Vec<Value> = specs
-                        .iter()
-                        .map(|(g, _, _)| self.make_call("aria2.removeDownloadResult", g))
-                        .collect();
-                    let _ = self.multicall(rm_calls).await;
                     let add_calls: Vec<Value> = specs
                         .iter()
                         .map(|(_, uris, dir)| {
@@ -1069,15 +1093,20 @@ impl Aria2Engine {
                         })
                         .collect();
                     if let Some(add_res) = self.multicall(add_calls).await {
-                        for item in add_res {
+                        let mut rm_calls: Vec<Value> = Vec::new();
+                        for ((old_gid, _, _), item) in specs.iter().zip(add_res) {
                             if let Some(arr) = item.as_array() {
                                 if let Some(new_gid) = arr.first().and_then(|v| v.as_str()) {
                                     self.record_created(new_gid);
                                 }
+                                rm_calls.push(self.make_call("aria2.removeDownloadResult", old_gid));
                                 succeeded += 1;
                             } else {
                                 failed += 1;
                             }
+                        }
+                        if !rm_calls.is_empty() {
+                            let _ = self.multicall(rm_calls).await;
                         }
                     } else {
                         failed += specs.len();
@@ -1161,7 +1190,8 @@ impl Aria2Engine {
         }
         struct Aria2InspectGuard {
             engine: Aria2Engine,
-            meta_gid: String,
+            meta_gid: Option<String>,
+            torrent_gid: Option<String>,
             stage_dir: Option<PathBuf>,
             armed: bool,
         }
@@ -1172,10 +1202,20 @@ impl Aria2Engine {
                 }
                 let engine = self.engine.clone();
                 let meta_gid = self.meta_gid.clone();
+                let torrent_gid = self.torrent_gid.clone();
                 let stage_dir = self.stage_dir.clone();
                 tokio::spawn(async move {
-                    let _ = engine.rpc("aria2.forceRemove", vec![json!(&meta_gid)]).await;
-                    let _ = engine.rpc("aria2.removeDownloadResult", vec![json!(&meta_gid)]).await;
+                    if let Some(ref tg) = torrent_gid {
+                        let _ = engine.rpc("aria2.forceRemove", vec![json!(tg)]).await;
+                        let _ = engine.rpc("aria2.removeDownloadResult", vec![json!(tg)]).await;
+                        if let Ok(mut map) = engine.inspected_torrents.lock() {
+                            map.remove(tg);
+                        }
+                    }
+                    if let Some(ref mg) = meta_gid {
+                        let _ = engine.rpc("aria2.forceRemove", vec![json!(mg)]).await;
+                        let _ = engine.rpc("aria2.removeDownloadResult", vec![json!(mg)]).await;
+                    }
                     if let Some(sd) = stage_dir {
                         crate::hub::cleanup_meta_stage_dir(&sd);
                     }
@@ -1183,19 +1223,25 @@ impl Aria2Engine {
             }
         }
 
-        let meta_gid = self.rpc("aria2.addUri", vec![json!([magnet]), Value::Object(init_opts)]).await?
-            .as_str().unwrap_or("").to_string();
-        self.record_created(&meta_gid);
         let mut guard = Aria2InspectGuard {
             engine: self.clone(),
-            meta_gid: meta_gid.clone(),
+            meta_gid: None,
+            torrent_gid: None,
             stage_dir: stage_dir.clone(),
             armed: true,
         };
+        let meta_gid = self.rpc("aria2.addUri", vec![json!([magnet]), Value::Object(init_opts)]).await?
+            .as_str().unwrap_or("").to_string();
+        if meta_gid.is_empty() {
+            return Err(AppError::BadRequest("aria2 添加磁力失败".into()));
+        }
+        guard.meta_gid = Some(meta_gid.clone());
+        self.record_created(&meta_gid);
         for _ in 0..60 {
             if let Ok(st) = self.rpc("aria2.tellStatus", vec![json!(&meta_gid)]).await {
                 if let Some(torrent_gid) = st["followedBy"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
                     let gid2 = torrent_gid.to_string();
+                    guard.torrent_gid = Some(gid2.clone());
                     self.record_created(&gid2);
                     let _ = self.rpc("aria2.removeDownloadResult", vec![json!(&meta_gid)]).await;
                     let st2 = self.rpc("aria2.tellStatus", vec![json!(&gid2)]).await.unwrap_or(Value::Null);
@@ -1205,6 +1251,9 @@ impl Aria2Engine {
                         && let Some(tb64) = Self::read_saved_torrent_b64(sd, info_hash)
                         && let Ok(mut map) = self.inspected_torrents.lock()
                     {
+                        if map.len() > 512 {
+                            map.clear();
+                        }
                         map.insert(gid2.clone(), (tb64, Some(sd.clone())));
                     }
                     let title = st2["bittorrent"]["info"]["name"].as_str().unwrap_or(&gid2).to_string();
@@ -1230,21 +1279,10 @@ impl Aria2Engine {
                     }
                 }
                 if st["status"].as_str() == Some("error") {
-                    guard.armed = false;
-                    let _ = self.rpc("aria2.removeDownloadResult", vec![json!(&meta_gid)]).await;
-                    if let Some(ref sd) = stage_dir {
-                        crate::hub::cleanup_meta_stage_dir(sd);
-                    }
                     return Err(AppError::BadRequest("磁力元数据解析失败".into()));
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        guard.armed = false;
-        let _ = self.rpc("aria2.forceRemove", vec![json!(&meta_gid)]).await;
-        let _ = self.rpc("aria2.removeDownloadResult", vec![json!(&meta_gid)]).await;
-        if let Some(ref sd) = stage_dir {
-            crate::hub::cleanup_meta_stage_dir(sd);
         }
         Err(AppError::BadRequest("解析元数据超时".into()))
     }

@@ -2,10 +2,11 @@
   import { onDestroy, onMount } from 'svelte';
   import { api, type DownloadTask } from '../../shared/api/client';
   import { appStore } from '../../shared/stores/app.svelte';
+  import { taskStore } from '../../shared/stores/tasks.svelte';
   import ActivitySpinner from '../../shared/components/ActivitySpinner.svelte';
   import { backdropClose } from '../../shared/actions/backdrop';
   import { portal } from '../../shared/actions/portal';
-    import MediaPlayer from '../player/MediaPlayer.svelte';
+  import MediaPlayer from '../player/MediaPlayer.svelte';
   import ArchiveModal from '../fs/ArchiveModal.svelte';
 
   interface InspectFile {
@@ -982,15 +983,13 @@
     let lastAddErr = '';
     try {
       const savePath = activeSavePath();
-      let autoRenamedName = '';
       if (urls.length === 1) {
         try {
-          const res = await api<{ ok: boolean; engine?: string; auto_renamed?: string | null }>('/downloads/add', {
+          await api<{ ok: boolean; engine?: string; auto_renamed?: string | null }>('/downloads/add', {
             method: 'POST',
             body: JSON.stringify({ engine: addEngine, url: urls[0], save_path: savePath }),
           });
           addedOk += 1;
-          if (res?.auto_renamed) autoRenamedName = res.auto_renamed;
         } catch (e: unknown) {
           addedFail += 1;
           const msg = e instanceof Error ? e.message : String(e ?? '');
@@ -1261,7 +1260,10 @@
     }
   }
 
+  let filesSheetSeq = 0;
+
   function closeFilesSheet() {
+    filesSheetSeq += 1;
     filesSheet = null;
     if (filesSheetTimer) {
       clearInterval(filesSheetTimer);
@@ -1273,9 +1275,10 @@
     if (!filesSheet || filesSheetRefreshing) return;
     filesSheetRefreshing = true;
     const t = filesSheet.task;
+    const seq = filesSheetSeq;
     try {
       const files = await api<TaskFileEntry[]>(`/downloads/${t.engine}/${encodeURIComponent(t.id)}/files`);
-      if (filesSheet && filesSheet.task.id === t.id && filesSheet.task.engine === t.engine) {
+      if (seq === filesSheetSeq && filesSheet && filesSheet.task.id === t.id && filesSheet.task.engine === t.engine) {
         const latestTask = tasks.find((x) => x.engine === t.engine && x.id === t.id) || t;
         filesSheet = { task: latestTask, files, loading: false };
       }
@@ -1287,10 +1290,12 @@
 
   async function openTaskFiles(t: DownloadTask) {
     closeFilesSheet();
+    const seq = ++filesSheetSeq;
     appStore.pushNavLayer('dl-files');
     filesSheet = { task: t, files: [], loading: true };
     try {
       const files = await api<TaskFileEntry[]>(`/downloads/${t.engine}/${encodeURIComponent(t.id)}/files`);
+      if (seq !== filesSheetSeq || !filesSheet) return;
       filesSheet = { task: t, files, loading: false };
       if (!isFinished(t)) {
         filesSheetTimer = setInterval(() => {
@@ -1298,6 +1303,7 @@
         }, 2000);
       }
     } catch (err: unknown) {
+      if (seq !== filesSheetSeq) return;
       closeFilesSheet();
       showToast((err instanceof Error ? err.message : '') || appStore.t('dl.filesLoadFail'), 'err');
     }
@@ -1329,7 +1335,7 @@
     }
 
     if (['zip', 'rar', '7z', 'tar', 'gz', 'cbz'].includes(ext)) {
-      filesSheet = null;
+      closeFilesSheet();
       openedArchive = { mount: m, path: p };
       return;
     }
@@ -1447,6 +1453,8 @@
   }}
   onpointermove={onDlWindowPointerMove}
   onpointerup={onDlWindowPointerUp}
+  onpointercancel={onDlWindowPointerUp}
+  onblur={onDlWindowPointerUp}
   onkeydown={(e) => {
     if (appStore.activeTab !== 'downloads' || streamingVideo || openedArchive) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
@@ -2440,7 +2448,13 @@
     mount={openedArchive.mount}
     path={openedArchive.path}
     onClose={() => (openedArchive = null)}
-    onExtracted={() => showToast(appStore.t('dl.extractSubmitted'))}
+    onExtracted={(tid) => {
+      if (tid) {
+        taskStore.trackSessionTask(tid);
+        void taskStore.sync();
+      }
+      showToast(appStore.t('dl.extractSubmitted'));
+    }}
   />
 {/if}
 

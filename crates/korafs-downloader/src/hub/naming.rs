@@ -64,6 +64,58 @@ pub(crate) fn is_public_probe_url(raw: &str) -> bool {
     true
 }
 
+/// 离线下载链接安全校验：拦截 file:// 等危险本地协议；对非管理员账号额外强制 SSRF 阻断（禁止访问回环、云元数据与内网私有网段）
+pub(crate) async fn validate_download_url_for_user(raw: &str, is_admin: bool) -> Result<(), korafs_core::error::AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(korafs_core::error::AppError::BadRequest("下载链接不能为空".into()));
+    }
+    let lower_full = trimmed.to_ascii_lowercase();
+    if lower_full.starts_with("magnet:") || lower_full.starts_with("ed2k:") || lower_full.starts_with("thunder://") {
+        return Ok(());
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Ok(());
+    };
+    let scheme = parsed.scheme();
+    if matches!(scheme, "file" | "gopher" | "dict" | "php" | "data" | "javascript") {
+        return Err(korafs_core::error::AppError::Forbidden("不允许使用本地或受限协议链接".into()));
+    }
+    if is_admin {
+        return Ok(());
+    }
+    if !matches!(scheme, "http" | "https" | "ftp" | "ftps" | "sftp") {
+        return Ok(());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(korafs_core::error::AppError::BadRequest("无效的下载链接主机".into()));
+    };
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if korafs_core::net::is_forbidden_hostname(&clean_host) {
+        return Err(korafs_core::error::AppError::Forbidden("普通账号禁止下载回环或内网地址资源".into()));
+    }
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if korafs_core::net::is_non_public_ip(ip) {
+            return Err(korafs_core::error::AppError::Forbidden("普通账号禁止下载内网或私有网段资源".into()));
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((clean_host.as_str(), port)),
+    )
+    .await
+    {
+        for addr in addrs {
+            if korafs_core::net::is_non_public_ip(addr.ip()) {
+                return Err(korafs_core::error::AppError::Forbidden("目标域名解析到内网或保留地址，已拒绝下载".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 
 pub fn engine_short_suffix(engine: &str) -> &'static str {
     match engine {

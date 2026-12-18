@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
-type DirSummaryCache = DashMap<(PathBuf, bool), (i64, u64, u64)>;
+const DIR_CACHE_TTL_SECS: u64 = 60;
+type DirSummaryCache = DashMap<(PathBuf, bool), (Instant, i64, u64, u64)>;
 
 fn dir_count_cache() -> &'static DirSummaryCache {
     static CACHE: OnceLock<DirSummaryCache> = OnceLock::new();
@@ -38,9 +39,10 @@ fn dir_summary_sync(dir: &Path, mtime: i64, show_hidden: bool) -> (u64, u64) {
     let cache = dir_count_cache();
     let cache_key = (dir.to_path_buf(), show_hidden);
     if let Some(hit) = cache.get(&cache_key)
-        && hit.0 == mtime
+        && hit.0.elapsed().as_secs() < DIR_CACHE_TTL_SECS
+        && hit.1 == mtime
     {
-        return (hit.1, hit.2);
+        return (hit.2, hit.3);
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
     let mut direct_cnt = 0u64;
@@ -102,7 +104,7 @@ fn dir_summary_sync(dir: &Path, mtime: i64, show_hidden: bool) -> (u64, u64) {
     if cache.len() >= 2048 {
         cache.clear();
     }
-    cache.insert(cache_key, (mtime, direct_cnt, total_size));
+    cache.insert(cache_key, (Instant::now(), mtime, direct_cnt, total_size));
     (direct_cnt, total_size)
 }
 
@@ -134,7 +136,7 @@ pub async fn list_dir(
         let Ok(ft) = item.file_type().await else { continue };
         if ft.is_symlink() {
             let Ok(canon_target) = item.path().canonicalize() else { continue };
-            if !canon_target.starts_with(&canon_root) {
+            if korafs_core::sandbox::verify_canonical_inside(&canon_target, &canon_root, show_hidden).is_err() {
                 continue;
             }
         }
@@ -222,19 +224,30 @@ pub async fn mkdir(user: AuthUser, State(core): State<CoreState>, Json(req): Jso
 }
 
 pub async fn rename(user: AuthUser, State(core): State<CoreState>, Json(req): Json<RenamePayload>) -> Result<Json<serde_json::Value>, AppError> {
-    let (mount, from, from_rel) = core.mounts.resolve_for_user(&req.mount, &req.from, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let (mount, _, from, from_rel) = core.mounts.resolve_logical_leaf_for_user(
+        &req.mount,
+        &req.from,
+        &user.root_dir,
+        user.readonly,
+        user.can_access_hidden(),
+    )?;
     if mount.readonly { return Err(AppError::Forbidden("当前账号仅有只读权限".into())); }
     let (_, to, to_rel) = core.mounts.resolve_for_user(&req.mount, &req.to, &user.root_dir, user.readonly, user.can_access_hidden())?;
     if from_rel.is_empty() || to_rel.is_empty() {
         return Err(AppError::Forbidden("禁止重命名根目录".into()));
     }
-    let logical_from = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone()).join(&from_rel);
-    if tokio::fs::symlink_metadata(&logical_from).await.map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+    if tokio::fs::symlink_metadata(&from).await.map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err(AppError::Forbidden("禁止重命名软链接".into()));
     }
+    if from == to {
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
+    if tokio::fs::symlink_metadata(&to).await.is_ok() {
+        return Err(AppError::Conflict("目标文件或文件夹已存在".into()));
+    }
     tokio::fs::rename(&from, &to).await?;
-    crate::stream::purge_shares_for_path(&core.db, &req.mount, &from_rel, &user.root_dir).await;
-    crate::stream::purge_shares_for_path(&core.db, &req.mount, &to_rel, &user.root_dir).await;
+    crate::stream::purge_shares_for_path(&core.db, &mount.name, &from_rel, &user.root_dir).await;
+    crate::stream::purge_shares_for_path(&core.db, &mount.name, &to_rel, &user.root_dir).await;
     korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &from).await;
     korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &to).await;
     invalidate_dir_cache_for(&from);
@@ -264,17 +277,22 @@ pub async fn toggle_hidden(
     let mut updated = 0usize;
     let mut skipped = 0usize;
     for raw_path in &req.paths {
-        let (_, from, from_rel) = core.mounts.resolve_for_user(&req.mount, raw_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+        let (_, _, from, from_rel) = core.mounts.resolve_logical_leaf_for_user(
+            &req.mount,
+            raw_path,
+            &user.root_dir,
+            user.readonly,
+            user.can_access_hidden(),
+        )?;
         if from_rel.is_empty() {
             return Err(AppError::Forbidden("禁止隐藏根目录".into()));
         }
-        let logical_from = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone()).join(&from_rel);
-        if tokio::fs::symlink_metadata(&logical_from).await.map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-            return Err(AppError::Forbidden("禁止修改软链接的隐藏属性".into()));
-        }
-        if !from.exists() {
+        let Ok(meta) = tokio::fs::symlink_metadata(&from).await else {
             skipped += 1;
             continue;
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::Forbidden("禁止修改软链接的隐藏属性".into()));
         }
         let Some(fname) = from.file_name().and_then(|n| n.to_str()) else {
             return Err(AppError::BadRequest("无效的文件名".into()));
@@ -323,8 +341,8 @@ pub async fn toggle_hidden(
             }
             return Err(e.into());
         }
-        crate::stream::purge_shares_for_path(&core.db, &req.mount, &from_rel, &user.root_dir).await;
-        crate::stream::purge_shares_for_path(&core.db, &req.mount, &to_rel_clean, &user.root_dir).await;
+        crate::stream::purge_shares_for_path(&core.db, &mount.name, &from_rel, &user.root_dir).await;
+        crate::stream::purge_shares_for_path(&core.db, &mount.name, &to_rel_clean, &user.root_dir).await;
         korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &from).await;
         korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &to).await;
         invalidate_dir_cache_for(&from);
@@ -362,6 +380,9 @@ pub async fn save_text(user: AuthUser, State(core): State<CoreState>, Json(req):
     if mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
+    if clean_rel.is_empty() || full.is_dir() {
+        return Err(AppError::BadRequest("保存目标必须是有效文件路径".into()));
+    }
     if let Some(expected) = req.expected_mtime
         && let Ok(meta) = tokio::fs::metadata(&full).await
     {
@@ -381,7 +402,7 @@ pub async fn save_text(user: AuthUser, State(core): State<CoreState>, Json(req):
     }
     invalidate_dir_cache_for(&full);
     core.emit_fs_change(&full);
-    crate::stream::purge_shares_for_path(&core.db, &req.mount, &clean_rel, &user.root_dir).await;
+    crate::stream::purge_shares_for_path(&core.db, &mount.name, &clean_rel, &user.root_dir).await;
     let meta = tokio::fs::metadata(&full).await?;
     let new_mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
     Ok(Json(serde_json::json!({

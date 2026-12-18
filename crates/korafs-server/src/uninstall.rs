@@ -185,6 +185,7 @@ pub async fn run_uninstall(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
         // 仅清理挂载目录内的 KoraFS 隐藏临时目录（绝不触碰用户文件）
         for m in &cfg.mounts {
             rm_any(&m.path.join(".korafs_uploads"), &mut removed);
+            rm_any(&m.path.join(".korafs-meta"), &mut removed);
             if let Ok(rd) = std::fs::read_dir(&m.path) {
                 for ent in rd.flatten() {
                     let fname = ent.file_name().to_string_lossy().into_owned();

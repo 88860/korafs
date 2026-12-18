@@ -26,11 +26,12 @@
   let showHidden = $state(typeof localStorage !== 'undefined' && localStorage.getItem('korafs_show_hidden') === '1');
   const addMenuOpen = $derived(appStore.activePopover === 'add');
 
-  let searchOpen = $state(false);
   let searchText = $state('');
   let searchHits = $state<(FileEntry & { mount?: string })[] | null>(null);
   let searching = $state(false);
-  let searchTimer: any = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+  let searchAbort: AbortController | null = null;
 
   let notice = $state<{ text: string; kind: 'info' | 'err' } | null>(null);
   let noticeTimer: any = null;
@@ -322,29 +323,46 @@
 
   async function runSearch(immediate = false) {
     const q = searchText.trim();
-    clearTimeout(searchTimer);
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchAbort?.abort();
+    searchAbort = null;
     if (!q) {
+      searchSeq++;
       searchHits = null;
       searching = false;
       if (selected.size > 0) exitSelectMode();
       return;
     }
+    const seq = ++searchSeq;
     const exec = async () => {
+      searchTimer = null;
+      const ctrl = new AbortController();
+      searchAbort = ctrl;
       searching = true;
       try {
-        searchHits = await api<(FileEntry & { mount: string })[]>(
-          `/fs/search?mount=${encodeURIComponent(appStore.currentMount)}&path=${encodeURIComponent(appStore.currentPath)}&q=${encodeURIComponent(q)}&limit=100&show_hidden=${effectiveShowHidden ? 'true' : 'false'}`
+        const hits = await api<(FileEntry & { mount: string })[]>(
+          `/fs/search?mount=${encodeURIComponent(appStore.currentMount)}&path=${encodeURIComponent(appStore.currentPath)}&q=${encodeURIComponent(q)}&limit=100&show_hidden=${effectiveShowHidden ? 'true' : 'false'}`,
+          { signal: ctrl.signal }
         );
+        if (seq !== searchSeq) return;
+        searchHits = hits;
         if (selected.size > 0) {
           const live = new Set((searchHits ?? []).map((e) => e.path));
           const next = new Set([...selected].filter((p) => live.has(p)));
           if (next.size !== selected.size) selected = next;
           if (next.size === 0) selectMode = false;
         }
-      } catch {
+      } catch (e: unknown) {
+        if (seq !== searchSeq || (e instanceof Error && e.name === 'AbortError')) return;
         searchHits = null;
       } finally {
-        searching = false;
+        if (seq === searchSeq) {
+          searching = false;
+          if (searchAbort === ctrl) searchAbort = null;
+        }
       }
     };
     if (immediate) await exec();
@@ -352,14 +370,21 @@
   }
 
   function closeSearch() {
-    searchOpen = false;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchAbort?.abort();
+    searchAbort = null;
+    searchSeq++;
+    searching = false;
     searchText = '';
     searchHits = null;
     if (selected.size > 0) exitSelectMode();
   }
 
   function goUp() {
-    if (searchOpen || searchHits !== null) {
+    if (searchText || searchHits !== null) {
       closeSearch();
       return;
     }
@@ -411,6 +436,7 @@
   async function openProperties(paths: string[], mountOverride?: string) {
     if (paths.length === 0) return;
     closePopovers();
+    appStore.pushNavLayer('fs-props');
     const mount = mountOverride || appStore.currentMount;
     propsModal = { mount, paths: [...paths], loading: true, togglingHidden: false, error: null, data: null };
     try {
@@ -441,6 +467,10 @@
         body: JSON.stringify({ mount: targetMount, paths: oldPaths, hidden: nextHidden }),
       });
       const nextPaths = oldPaths.map((rp) => computeToggledPath(rp, nextHidden));
+      evictThumbCache(targetMount, [...oldPaths, ...nextPaths]);
+      for (const rp of oldPaths) {
+        appStore.invalidateDirCache(targetMount, parentDirOf(rp));
+      }
       if (res.updated > 0) {
         showNotice(appStore.t(nextHidden ? 'fs.hiddenDone' : 'fs.unhiddenDone', { n: res.updated }));
       }
@@ -1027,7 +1057,7 @@
       ) {
         targetEntries = appStore.entries;
       } else {
-        const hiddenQs = canAccessHidden ? '&show_hidden=1' : '';
+        const hiddenQs = canAccessHidden ? '&show_hidden=true' : '';
         targetEntries = await api<FileEntry[]>(
           `/fs/list?mount=${encodeURIComponent(dstMount)}&path=${encodeURIComponent(targetDir)}${hiddenQs}`,
         );
@@ -1035,6 +1065,7 @@
       const existingNames = new Set(targetEntries.map((e) => e.name));
       const conflicts = items.filter((it) => existingNames.has(it.name)).map((it) => it.name);
       if (conflicts.length > 0) {
+        appStore.pushNavLayer('fs-conflict');
         conflictModal = {
           mode,
           srcMount,
@@ -1087,6 +1118,7 @@
 
   function askDelete(paths: string[], explicitMount?: string) {
     closePopovers();
+    appStore.pushNavLayer('fs-delete');
     deleteModal = { mount: explicitMount, paths, busy: false };
   }
 
@@ -1132,6 +1164,7 @@
 
   function batchCompress(paths: string[], explicitMount?: string) {
     closePopovers();
+    appStore.pushNavLayer('fs-compress');
     const mount = paths.length > 0 ? resolveMountForPath(paths[0], explicitMount) : (explicitMount || appStore.currentMount);
     const baseName = paths.length === 1 ? (paths[0].split('/').pop() || 'archive') : 'archive';
     const singleEntry = paths.length === 1
@@ -1451,6 +1484,7 @@
       };
     });
     exitSelectMode();
+    appStore.pushNavLayer('fs-share');
     shareModal = {
       items,
       ttlPreset: 7,
@@ -1464,6 +1498,7 @@
 
   function createFile() {
     closePopovers();
+    appStore.pushNavLayer('fs-input');
     inputModal = {
       title: appStore.t('fs.newFile'),
       placeholder: appStore.t('fs.newFilePlaceholder'),
@@ -1482,6 +1517,7 @@
 
   function createFolder() {
     closePopovers();
+    appStore.pushNavLayer('fs-input');
     inputModal = {
       title: appStore.t('fs.newFolder'),
       placeholder: appStore.t('fs.newFolderPlaceholder'),
@@ -1499,6 +1535,7 @@
 
   function renamePath(oldPath: string, explicitMount?: string) {
     closePopovers();
+    appStore.pushNavLayer('fs-input');
     const targetMount = resolveMountForPath(oldPath, explicitMount);
     const oldName = oldPath.split('/').pop() || '';
     inputModal = {
@@ -1563,12 +1600,14 @@
     });
   }
 
-  const fmtSize = (b: number) =>
-    b >= 1073741824
-      ? `${(b / 1073741824).toFixed(2)} GB`
-      : b >= 1048576
-        ? `${(b / 1048576).toFixed(1)} MB`
-        : `${Math.max(1, Math.round(b / 1024))} KB`;
+  const fmtSize = (b: number) => {
+    if (!b || b <= 0) return '0 B';
+    if (b >= 1099511627776) return `${(b / 1099511627776).toFixed(2)} TB`;
+    if (b >= 1073741824) return `${(b / 1073741824).toFixed(2)} GB`;
+    if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return `${b} B`;
+  };
 
   const fmtTime = (sec: number) => {
     if (!sec) return '';
@@ -1637,7 +1676,11 @@
     if (fsDestroyed || appStore.activeTab !== 'files') return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     clearTimeout(fsEventRefreshTimer);
-    if (navAnimTimer) clearTimeout(navAnimTimer);
+    if (navAnimTimer) {
+      clearTimeout(navAnimTimer);
+      navAnimTimer = null;
+      navAnimDir = 'none';
+    }
     fsEventRefreshTimer = setTimeout(() => {
       if (fsDestroyed || appStore.activeTab !== 'files') return;
       void refreshCurrent(true);
@@ -1649,7 +1692,7 @@
     const payload = (raw || '').trim();
     if (!payload) return;
     if (payload === '*') {
-      appStore.invalidateDirCache(appStore.currentMount, appStore.currentPath);
+      appStore.invalidateDirCache();
       scheduleLiveFsRefresh();
       return;
     }
@@ -1814,13 +1857,13 @@
   onpointercancel={onWindowPointerUp}
   onblur={onWindowPointerUp}
   onkeydown={(e) => {
-    if (appStore.activeTab !== 'files' || appStore.activeImage || appStore.welcomeNoticeOpen || uploadStore.conflictJob) return;
+    if (appStore.activeTab !== 'files' || appStore.activeImage || appStore.welcomeNoticeOpen || uploadStore.conflictJob || playingPath || archivePath) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-    const hasOverlay = Boolean(inputModal || deleteModal || shareModal || propsModal || compressModal || conflictModal || playingPath || archivePath);
+    const hasOverlay = Boolean(inputModal || deleteModal || shareModal || propsModal || compressModal || conflictModal);
     if (e.key === 'Escape') {
       if (conflictModal && !conflictModal.busy) conflictModal = null;
-      else if (inputModal) inputModal = null;
+      else if (inputModal && !inputModal.busy) inputModal = null;
       else if (deleteModal && !deleteModal.busy) deleteModal = null;
       else if (shareModal) shareModal = null;
       else if (propsModal) propsModal = null;
@@ -1952,7 +1995,7 @@
           />
           {#if searchText}
             <button
-              onclick={() => { searchText = ''; searchHits = null; }}
+              onclick={closeSearch}
               class="k-pill k-tap absolute right-1.5 h-5 w-5 rounded-full text-[11px] opacity-55 hover:opacity-100"
             >✕</button>
           {/if}
@@ -2187,7 +2230,7 @@
       {#if searchText}
         <span class="k-files-surface absolute right-2 z-10 flex items-center">
           <button
-            onclick={() => { searchText = ''; searchHits = null; }}
+            onclick={closeSearch}
             class="k-pill k-tap h-6 w-6 rounded-full text-xs opacity-55 hover:opacity-100"
           >✕</button>
         </span>
@@ -2227,7 +2270,7 @@
   {/if}
 
   {#key `${appStore.currentMount}:${appStore.currentPath}`}
-  <div class="w-full min-w-0 max-w-full px-3 pt-3 transition-opacity duration-150 sm:px-6 sm:pt-3.5 lg:px-10 2xl:px-12 {(selectMode && visibleSelectedPaths.length > 0) || (clipboard && !isReadonly) ? 'pb-28 md:pb-24' : 'pb-16'} {dirLoading && sortedEntries.length > 0 ? 'opacity-55' : 'opacity-100'}">
+  <div class="w-full min-w-0 max-w-full px-3 pt-3 sm:px-6 sm:pt-3.5 lg:px-10 2xl:px-12 {(selectMode && visibleSelectedPaths.length > 0) || (clipboard && !isReadonly) ? 'pb-28 md:pb-24' : 'pb-16'}">
   {#if sortedEntries.length === 0}
     {#if !dirInitialized || dirLoading || searching}
       <div class="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
@@ -2315,13 +2358,15 @@
               <FileIcon isDir={false} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="lg" />
               <img
                 draggable="false"
-                use:lazyThumb={`/api/v1/fs/thumb?mount=${encodeURIComponent((entry as any).mount || appStore.currentMount)}&path=${encodeURIComponent(entry.path)}&w=320`}
+                use:lazyThumb={`/api/v1/fs/thumb?mount=${encodeURIComponent((entry as any).mount || appStore.currentMount)}&path=${encodeURIComponent(entry.path)}&w=360`}
                 alt=""
                 class="absolute inset-0 h-full w-full rounded-xl bg-black/15 object-cover"
               />
             </div>
           {:else}
-            <FileIcon isDir={entry.is_dir} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="lg" />
+            <div class="flex h-15 w-15 items-center justify-center sm:h-16 sm:w-16">
+              <FileIcon isDir={entry.is_dir} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="lg" />
+            </div>
           {/if}
 
           <div class="mt-1.5 line-clamp-2 w-full text-[12.5px] font-medium leading-snug [overflow-wrap:anywhere]">{entry.name}</div>
@@ -2389,10 +2434,12 @@
             {#if !entry.is_dir && (isImage(entry) || isVideo(entry))}
               <div class="relative flex h-9 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg">
                 <FileIcon isDir={false} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="sm" />
-                <img draggable="false" use:lazyThumb={`/api/v1/fs/thumb?mount=${encodeURIComponent((entry as any).mount || appStore.currentMount)}&path=${encodeURIComponent(entry.path)}&w=320`} alt="" class="absolute inset-0 h-full w-full rounded-lg bg-black/15 object-cover" />
+                <img draggable="false" use:lazyThumb={`/api/v1/fs/thumb?mount=${encodeURIComponent((entry as any).mount || appStore.currentMount)}&path=${encodeURIComponent(entry.path)}&w=360`} alt="" class="absolute inset-0 h-full w-full rounded-lg bg-black/15 object-cover" />
               </div>
             {:else}
-              <FileIcon isDir={entry.is_dir} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="sm" />
+              <div class="flex h-9 w-11 shrink-0 items-center justify-center">
+                <FileIcon isDir={entry.is_dir} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="sm" />
+              </div>
             {/if}
             <div class="min-w-0 flex-1">
               <div class="truncate text-[13.5px] font-medium">{entry.name}</div>
@@ -2673,11 +2720,12 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
+    use:portal
     use:fitViewportMenu={{ x: blankCtxMenu.x, y: blankCtxMenu.y }}
     onclick={(e) => e.stopPropagation()}
     oncontextmenu={(e) => e.preventDefault()}
     style="left: {blankCtxMenu.x}px; top: {blankCtxMenu.y}px;"
-    class="glass-float k-anim-menu fixed z-50 max-h-[calc(100dvh-16px)] w-56 divide-y divide-black/6 overflow-y-auto rounded-2xl py-1 text-[12.5px] shadow-lg dark:divide-white/8"
+    class="glass-float k-anim-menu fixed z-[65] max-h-[calc(100dvh-16px)] w-56 divide-y divide-black/6 overflow-y-auto rounded-2xl py-1 text-[12.5px] shadow-lg dark:divide-white/8"
   >
     <div class="py-0.5">
       <button
@@ -3567,30 +3615,30 @@
           disabled={conflictModal.busy}
           data-conflict-action="overwrite"
           onclick={() => resolveConflictModal('overwrite')}
-          class="k-pill k-tap flex h-9 w-full items-center justify-between rounded-xl bg-[var(--accent)] px-3.5 font-medium text-white shadow hover:brightness-110 disabled:opacity-50"
+          class="k-pill k-tap flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl bg-[var(--accent)] px-3.5 font-medium text-white shadow hover:brightness-110 disabled:opacity-50"
         >
-          <span>{appStore.t('archive.replaceFiles')}</span>
-          <span class="text-[11px] opacity-85">{appStore.t('archive.replaceDesc')}</span>
+          <span class="shrink-0">{appStore.t('archive.replaceFiles')}</span>
+          <span class="min-w-0 truncate text-[11px] opacity-85">{appStore.t('archive.replaceDesc')}</span>
         </button>
         <button
           type="button"
           disabled={conflictModal.busy}
           data-conflict-action="rename"
           onclick={() => resolveConflictModal('rename')}
-          class="k-pill k-tap flex h-9 w-full items-center justify-between rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
+          class="k-pill k-tap flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
         >
-          <span>{appStore.t('archive.keepBoth')}</span>
-          <span class="text-[11px] opacity-60">{appStore.t('archive.keepBothDesc')}</span>
+          <span class="shrink-0">{appStore.t('archive.keepBoth')}</span>
+          <span class="min-w-0 truncate text-[11px] opacity-60">{appStore.t('archive.keepBothDesc')}</span>
         </button>
         <button
           type="button"
           disabled={conflictModal.busy}
           data-conflict-action="skip"
           onclick={() => resolveConflictModal('skip')}
-          class="k-pill k-tap flex h-9 w-full items-center justify-between rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
+          class="k-pill k-tap flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-black/10 bg-black/[0.04] px-3.5 font-medium hover:bg-black/[0.08] disabled:opacity-50 dark:border-white/12 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
         >
-          <span>{appStore.t('archive.skipSame')}</span>
-          <span class="text-[11px] opacity-60">{appStore.t('archive.skipSameDesc')}</span>
+          <span class="shrink-0">{appStore.t('archive.skipSame')}</span>
+          <span class="min-w-0 truncate text-[11px] opacity-60">{appStore.t('archive.skipSameDesc')}</span>
         </button>
         <button
           type="button"

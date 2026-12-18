@@ -23,11 +23,17 @@ pub(crate) async fn fs_events_sse(
         .ok()
         .flatten();
     let rx = core.fs_events.subscribe();
+    let shutdown = core.shutdown_token.clone();
     let stream = futures_util::stream::unfold(
-        (rx, core, initial_pw_hash),
-        move |(mut rx, core, initial_pw_hash)| async move {
+        (rx, core, initial_pw_hash, shutdown),
+        move |(mut rx, core, initial_pw_hash, shutdown)| async move {
             loop {
-                match rx.recv().await {
+                let recv = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    res = rx.recv() => res,
+                };
+                match recv {
                     Ok(payload) => {
                         // 实时校验账号仍存在、密码未吊销，并获取最新权限快照（防止删号/改密/降权后长连接继续泄密）
                         let Ok(Some(row)) = sqlx::query(
@@ -69,11 +75,11 @@ pub(crate) async fn fs_events_sse(
                             payload
                         };
                         let ev = Event::default().event("fs").data(safe_payload);
-                        return Some((Ok::<Event, Infallible>(ev), (rx, core, initial_pw_hash)));
+                        return Some((Ok::<Event, Infallible>(ev), (rx, core, initial_pw_hash, shutdown)));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let ev = Event::default().event("fs").data("*");
-                        return Some((Ok::<Event, Infallible>(ev), (rx, core, initial_pw_hash)));
+                        return Some((Ok::<Event, Infallible>(ev), (rx, core, initial_pw_hash, shutdown)));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }

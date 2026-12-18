@@ -233,6 +233,11 @@ pub async fn auto_provision_enabled(
                 ));
             }
             let _ = std::fs::write(&conf_file, conf);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&conf_file, std::fs::Permissions::from_mode(0o600));
+            }
             let already = tcp_reachable(&a2_addr).await;
             let started = if already {
                 let a2_eng = crate::aria2::Aria2Engine::new(cfg.aria2.clone());
@@ -340,6 +345,11 @@ pub async fn auto_provision_enabled(
                     &settings_file,
                     serde_json::to_string_pretty(&settings).unwrap_or_default(),
                 );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&settings_file, std::fs::Permissions::from_mode(0o600));
+                }
             }
             let already = tcp_reachable(&tr_addr).await;
             let started = if already {

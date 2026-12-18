@@ -107,16 +107,36 @@ impl QbEngine {
         Ok(())
     }
 
-    async fn finalize_isolated_magnet(&self, hash: &str, stage_dir: &std::path::Path, target_dir: &str) {
+    async fn get_qb(&self, path_and_query: &str) -> Result<reqwest::Response, AppError> {
         let base = self.cfg.url.trim_end_matches('/');
+        let url = format!("{base}{path_and_query}");
+        let mut resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("qBittorrent 连接失败: {e}")))?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            self.force_login().await?;
+            resp = self
+                .client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("qBittorrent 连接失败: {e}")))?;
+        }
+        Ok(resp)
+    }
+
+    async fn finalize_isolated_magnet(&self, hash: &str, stage_dir: &std::path::Path, target_dir: &str) {
         for _ in 0..180 {
-            if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/files?hash={hash}")).send().await
+            if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/files?hash={hash}")).await
                 && let Ok(items) = r.json::<Vec<serde_json::Value>>().await
                 && !items.is_empty()
             {
                 let _ = self.action(hash, "pause").await;
                 let mut orig_title = String::new();
-                if let Ok(ir) = self.client.get(format!("{base}/api/v2/torrents/info?hashes={hash}")).send().await
+                if let Ok(ir) = self.get_qb(&format!("/api/v2/torrents/info?hashes={hash}")).await
                     && let Ok(list) = ir.json::<Vec<serde_json::Value>>().await
                     && let Some(info) = list.first()
                 {
@@ -130,12 +150,27 @@ impl QbEngine {
                     }
                 }
                 let _ = self.rename_root_in_place(hash, &orig_title, &current_paths, None, true).await;
-                let _ = self
+                let moved = self
                     .post_qb_form("/api/v2/torrents/setLocation", &[("hashes", hash), ("location", target_dir)])
-                    .await;
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
                 let _ = self.action(hash, "resume").await;
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                crate::hub::cleanup_meta_stage_dir(stage_dir);
+                if moved {
+                    let sd_str = stage_dir.to_string_lossy().trim_end_matches('/').to_string();
+                    for _ in 0..20 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        if let Ok(ir) = self.get_qb(&format!("/api/v2/torrents/info?hashes={hash}")).await
+                            && let Ok(list) = ir.json::<Vec<serde_json::Value>>().await
+                            && let Some(info) = list.first()
+                        {
+                            let cur_sp = info["save_path"].as_str().unwrap_or("").trim_end_matches('/');
+                            if !cur_sp.is_empty() && cur_sp != sd_str {
+                                break;
+                            }
+                        }
+                    }
+                    crate::hub::cleanup_meta_stage_dir(stage_dir);
+                }
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -585,9 +620,8 @@ impl QbEngine {
             return Err(AppError::BadRequest(format!("qBittorrent 添加种子失败 ({})", resp.status())));
         }
         if let Some(t) = tag {
-            let base = self.cfg.url.trim_end_matches('/');
             for _ in 0..20 {
-                if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/info?tag={t}")).send().await
+                if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/info?tag={t}")).await
                     && let Ok(list) = r.json::<Vec<serde_json::Value>>().await
                     && let Some(info) = list.first()
                     && let Some(hash) = info["hash"].as_str()
@@ -595,7 +629,7 @@ impl QbEngine {
                 {
                     let orig_title = info["name"].as_str().unwrap_or("");
                     let mut current_paths = HashMap::new();
-                    if let Ok(fr) = self.client.get(format!("{base}/api/v2/torrents/files?hash={hash}")).send().await
+                    if let Ok(fr) = self.get_qb(&format!("/api/v2/torrents/files?hash={hash}")).await
                         && let Ok(items) = fr.json::<Vec<serde_json::Value>>().await
                     {
                         for (i, v) in items.iter().enumerate() {
@@ -605,7 +639,7 @@ impl QbEngine {
                             }
                         }
                     }
-                    let _ = self.rename_root_in_place(hash, orig_title, &current_paths, None, true).await;
+                    let _ = self.rename_root_in_place(hash, orig_title, &current_paths, clean_rename, true).await;
                     let _ = self.action(hash, "resume").await;
                     break;
                 }
@@ -624,7 +658,6 @@ impl QbEngine {
     ) -> Result<(String, String, Vec<crate::model::InspectFile>), AppError> {
         self.ensure_login().await?;
         let trackers = self.sync_trackers().await;
-        let base = self.cfg.url.trim_end_matches('/');
         let tag = format!("korafs_inspect_{}", chrono::Utc::now().timestamp_millis());
         let mut fields = vec![
             ("stopped", "true".to_string()),
@@ -640,17 +673,39 @@ impl QbEngine {
                 if d.is_empty() { None } else { Some(d) }
             });
         let stage_dir = dir.and_then(|d| crate::hub::make_meta_stage_dir(d, "qb"));
-        struct StageDirGuard {
+        struct TorrentInspectGuard {
+            engine: QbEngine,
+            hash: Option<String>,
             dir: Option<std::path::PathBuf>,
+            armed: bool,
         }
-        impl Drop for StageDirGuard {
+        impl Drop for TorrentInspectGuard {
             fn drop(&mut self) {
-                if let Some(ref sd) = self.dir {
-                    crate::hub::cleanup_meta_stage_dir(sd);
+                if !self.armed {
+                    return;
                 }
+                let engine = self.engine.clone();
+                let hash = self.hash.clone();
+                let dir = self.dir.clone();
+                tokio::spawn(async move {
+                    if let Some(ref h) = hash {
+                        let _ = engine.action_with_opts(h, "delete", true).await;
+                        if let Ok(mut map) = engine.inspected_stage_dirs.lock() {
+                            map.remove(h);
+                        }
+                    }
+                    if let Some(ref sd) = dir {
+                        crate::hub::cleanup_meta_stage_dir(sd);
+                    }
+                });
             }
         }
-        let mut stage_guard = StageDirGuard { dir: stage_dir.clone() };
+        let mut guard = TorrentInspectGuard {
+            engine: self.clone(),
+            hash: None,
+            dir: stage_dir.clone(),
+            armed: true,
+        };
         if let Some(ref sd) = stage_dir {
             fields.push(("autoTMM", "false".to_string()));
             fields.push(("savepath", sd.to_string_lossy().into_owned()));
@@ -683,7 +738,7 @@ impl QbEngine {
         let mut hash = String::new();
         let mut title = filename.trim_end_matches(".torrent").to_string();
         for _ in 0..24 {
-            if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/info?tag={tag}")).send().await
+            if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/info?tag={tag}")).await
                 && let Ok(list) = r.json::<Vec<serde_json::Value>>().await
                 && let Some(first) = list.first()
                 && let Some(h) = first["hash"].as_str()
@@ -702,16 +757,20 @@ impl QbEngine {
         if hash.is_empty() {
             return Err(AppError::BadRequest("未能读取种子任务信息（可能该种子已在下载列表中）".into()));
         }
-        if let Some(sd) = stage_guard.dir.take()
+        guard.hash = Some(hash.clone());
+        if let Some(ref sd) = stage_dir
             && let Ok(mut map) = self.inspected_stage_dirs.lock()
         {
-            map.insert(hash.clone(), sd);
+            if map.len() > 512 {
+                map.clear();
+            }
+            map.insert(hash.clone(), sd.clone());
         }
         self.add_trackers_to_torrent(&hash, &trackers).await;
         let _ = self.action(&hash, "pause").await;
 
         for _ in 0..20 {
-            if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/files?hash={hash}")).send().await
+            if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/files?hash={hash}")).await
                 && let Ok(items) = r.json::<Vec<serde_json::Value>>().await
                 && !items.is_empty()
             {
@@ -727,11 +786,11 @@ impl QbEngine {
                         recommended: true,
                     })
                     .collect();
+                guard.armed = false;
                 return Ok((hash, title, files));
             }
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
-        let _ = self.action_with_opts(&hash, "delete", true).await;
         Err(AppError::BadRequest("未能解析种子内文件列表".into()))
     }
 
@@ -759,42 +818,31 @@ impl QbEngine {
                     }
                 }
             }
-            if delete_files {
-                let base = self.cfg.url.trim_end_matches('/');
-                if let Ok(resp) = self.client
-                    .get(format!("{base}/api/v2/torrents/info?hashes={id}"))
-                    .send()
-                    .await
-                    && let Ok(list) = resp.json::<Vec<serde_json::Value>>().await
-                {
-                    for item in list {
-                        let sp = item["save_path"].as_str().map(str::trim).filter(|s| !s.is_empty());
-                        if let Some(s) = sp {
-                            let sp_path = std::path::PathBuf::from(s);
-                            if let Some(parent) = sp_path.parent()
-                                && parent.file_name().and_then(|n| n.to_str()) == Some(".korafs-meta")
-                            {
-                                if let Some(base_p) = parent.parent() {
-                                    cleanup_roots.push(base_p.to_path_buf());
-                                }
-                                cleanup_targets.push(sp_path.clone());
-                            } else {
-                                cleanup_roots.push(sp_path.clone());
+            if delete_files
+                && let Ok(resp) = self.get_qb(&format!("/api/v2/torrents/info?hashes={id}")).await
+                && let Ok(list) = resp.json::<Vec<serde_json::Value>>().await
+            {
+                for item in list {
+                    let sp = item["save_path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    if let Some(s) = sp {
+                        let sp_path = std::path::PathBuf::from(s);
+                        if let Some(parent) = sp_path.parent()
+                            && parent.file_name().and_then(|n| n.to_str()) == Some(".korafs-meta")
+                        {
+                            if let Some(base_p) = parent.parent() {
+                                cleanup_roots.push(base_p.to_path_buf());
                             }
-                            if let Some(name) = item["name"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-                            {
-                                cleanup_targets.push(sp_path.join(name));
-                            }
+                            cleanup_targets.push(sp_path.clone());
+                        } else {
+                            cleanup_roots.push(sp_path.clone());
                         }
-                        if let Some(rp) = item["root_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            cleanup_targets.push(std::path::PathBuf::from(rp));
-                        }
-                        if let Some(cp) = item["content_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            cleanup_targets.push(std::path::PathBuf::from(cp));
-                        }
+                    }
+                    // 仅按真实磁盘 root_path / content_path 收集删除目标，避免按未改名的展示名误删其他同名文件/目录
+                    if let Some(rp) = item["root_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        cleanup_targets.push(std::path::PathBuf::from(rp));
+                    }
+                    if let Some(cp) = item["content_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        cleanup_targets.push(std::path::PathBuf::from(cp));
                     }
                 }
             }
@@ -839,10 +887,9 @@ impl QbEngine {
         self.ensure_login().await?;
         let trackers = self.sync_trackers().await;
         let hash = extract_btih(magnet).ok_or_else(|| AppError::BadRequest("无效的磁力链接哈希".into()))?;
-        let base = self.cfg.url.trim_end_matches('/');
-        let existing_info: Vec<serde_json::Value> = match self.client
-            .get(format!("{base}/api/v2/torrents/info?hashes={hash}"))
-            .send().await
+        let existing_info: Vec<serde_json::Value> = match self
+            .get_qb(&format!("/api/v2/torrents/info?hashes={hash}"))
+            .await
         {
             Ok(r) => r.json::<Vec<serde_json::Value>>().await.unwrap_or_default(),
             Err(_) => Vec::new(),
@@ -850,6 +897,7 @@ impl QbEngine {
         struct QbInspectGuard {
             engine: QbEngine,
             hash: String,
+            added_torrent: bool,
             stage_dir: Option<std::path::PathBuf>,
             armed: bool,
         }
@@ -860,9 +908,12 @@ impl QbEngine {
                 }
                 let engine = self.engine.clone();
                 let hash = self.hash.clone();
+                let added_torrent = self.added_torrent;
                 let stage_dir = self.stage_dir.clone();
                 tokio::spawn(async move {
-                    let _ = engine.action_with_opts(&hash, "delete", true).await;
+                    if added_torrent {
+                        let _ = engine.action_with_opts(&hash, "delete", true).await;
+                    }
                     if let Ok(mut map) = engine.inspected_stage_dirs.lock() {
                         map.remove(&hash);
                     }
@@ -874,7 +925,13 @@ impl QbEngine {
         }
 
         let existed = !existing_info.is_empty();
-        let mut created_stage_dir: Option<std::path::PathBuf> = None;
+        let mut guard = QbInspectGuard {
+            engine: self.clone(),
+            hash: hash.clone(),
+            added_torrent: false,
+            stage_dir: None,
+            armed: !existed,
+        };
         if let Some(first) = existing_info.first() {
             if let Some(req_root) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
                 let existing_sp = first["save_path"].as_str().unwrap_or("");
@@ -901,8 +958,11 @@ impl QbEngine {
             if let Some(ref sd) = stage_dir {
                 form.push(("autoTMM", "false".to_string()));
                 form.push(("savepath", sd.to_string_lossy().into_owned()));
-                created_stage_dir = Some(sd.clone());
+                guard.stage_dir = Some(sd.clone());
                 if let Ok(mut map) = self.inspected_stage_dirs.lock() {
+                    if map.len() > 512 {
+                        map.clear();
+                    }
                     map.insert(hash.clone(), sd.clone());
                 }
             } else if let Some(d) = dir {
@@ -930,26 +990,19 @@ impl QbEngine {
                     text.trim()
                 )));
             }
+            guard.added_torrent = true;
             self.add_trackers_to_torrent(&hash, &trackers).await;
             let _ = self.action(&hash, "resume").await;
         }
 
-        let mut guard = QbInspectGuard {
-            engine: self.clone(),
-            hash: hash.clone(),
-            stage_dir: created_stage_dir.clone(),
-            armed: !existed,
-        };
         for _ in 0..60 {
-            let resp = self.client
-                .get(format!("{base}/api/v2/torrents/files?hash={hash}"))
-                .send().await.map_err(|e| AppError::BadRequest(format!("qBittorrent 连接失败: {e}")))?;
+            let resp = self.get_qb(&format!("/api/v2/torrents/files?hash={hash}")).await?;
             if let Ok(items) = resp.json::<Vec<serde_json::Value>>().await
                 && !items.is_empty()
             {
                 let _ = self.action(&hash, "pause").await;
                 let mut title = hash.clone();
-                if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/info?hashes={hash}")).send().await
+                if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/info?hashes={hash}")).await
                     && let Ok(list) = r.json::<Vec<serde_json::Value>>().await
                     && let Some(name) = list.first().and_then(|v| v["name"].as_str())
                     && !name.is_empty()
@@ -968,16 +1021,6 @@ impl QbEngine {
                 return Ok((hash.clone(), title, files));
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        if !existed {
-            guard.armed = false;
-            let _ = self.action_with_opts(&hash, "delete", true).await;
-            if let Ok(mut map) = self.inspected_stage_dirs.lock() {
-                map.remove(&hash);
-            }
-            if let Some(ref sd) = created_stage_dir {
-                crate::hub::cleanup_meta_stage_dir(sd);
-            }
         }
         Err(AppError::BadRequest("解析元数据超时".into()))
     }
@@ -1107,11 +1150,9 @@ impl QbEngine {
     ) -> Result<(), AppError> {
         self.ensure_login().await?;
         let _ = self.action(hash, "pause").await;
-        let base = self.cfg.url.trim_end_matches('/');
-
         let mut orig_title = String::new();
         let mut current_save_path = String::new();
-        if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/info?hashes={hash}")).send().await
+        if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/info?hashes={hash}")).await
             && let Ok(list) = r.json::<Vec<serde_json::Value>>().await
             && let Some(info) = list.first()
         {
@@ -1120,7 +1161,7 @@ impl QbEngine {
         }
 
         let mut current_paths: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-        if let Ok(r) = self.client.get(format!("{base}/api/v2/torrents/files?hash={hash}")).send().await
+        if let Ok(r) = self.get_qb(&format!("/api/v2/torrents/files?hash={hash}")).await
             && let Ok(items) = r.json::<Vec<serde_json::Value>>().await
         {
             for (i, v) in items.iter().enumerate() {
@@ -1166,11 +1207,33 @@ impl QbEngine {
         if let Some(loc) = dir
             && loc.trim_end_matches('/') != current_save_path
         {
-            let _ = self.post_qb_form("/api/v2/torrents/setLocation", &[("hashes", hash), ("location", loc)]).await;
+            let loc_resp = self
+                .post_qb_form("/api/v2/torrents/setLocation", &[("hashes", hash), ("location", loc)])
+                .await?;
+            if !loc_resp.status().is_success() {
+                return Err(AppError::BadRequest(format!(
+                    "qBittorrent 切换保存目录失败 (HTTP {})",
+                    loc_resp.status().as_u16()
+                )));
+            }
         }
         if let Some(sd) = self.inspected_stage_dirs.lock().ok().and_then(|mut m| m.remove(hash)) {
+            let eng = self.clone();
+            let h = hash.to_string();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let sd_str = sd.to_string_lossy().trim_end_matches('/').to_string();
+                for _ in 0..20 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if let Ok(ir) = eng.get_qb(&format!("/api/v2/torrents/info?hashes={h}")).await
+                        && let Ok(list) = ir.json::<Vec<serde_json::Value>>().await
+                        && let Some(info) = list.first()
+                    {
+                        let cur_sp = info["save_path"].as_str().unwrap_or("").trim_end_matches('/');
+                        if !cur_sp.is_empty() && cur_sp != sd_str {
+                            break;
+                        }
+                    }
+                }
                 crate::hub::cleanup_meta_stage_dir(&sd);
             });
         }

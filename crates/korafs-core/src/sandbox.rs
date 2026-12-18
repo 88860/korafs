@@ -62,14 +62,12 @@ impl MountTable {
         Err(AppError::NotFound(format!("Mount '{name}' not found")))
     }
 
-    pub fn resolve_for_user(
+    fn resolve_mount_for_user(
         &self,
         mount_name: &str,
-        rel: &str,
         user_root_dir: &str,
         user_readonly: bool,
-        allow_hidden: bool,
-    ) -> Result<(MountConfig, PathBuf, String), AppError> {
+    ) -> Result<MountConfig, AppError> {
         let mut mount = if !user_root_dir.trim().is_empty() {
             let root_path = PathBuf::from(user_root_dir.trim());
             let canon_user_root = root_path.canonicalize().unwrap_or_else(|_| root_path.clone());
@@ -100,6 +98,18 @@ impl MountTable {
         if user_readonly {
             mount.readonly = true;
         }
+        Ok(mount)
+    }
+
+    pub fn resolve_for_user(
+        &self,
+        mount_name: &str,
+        rel: &str,
+        user_root_dir: &str,
+        user_readonly: bool,
+        allow_hidden: bool,
+    ) -> Result<(MountConfig, PathBuf, String), AppError> {
+        let mount = self.resolve_mount_for_user(mount_name, user_root_dir, user_readonly)?;
         let cleaned = clean_relative(rel)?;
         if !allow_hidden && has_hidden_segment(&cleaned) {
             return Err(AppError::Forbidden("Hidden items access denied".into()));
@@ -144,9 +154,45 @@ impl MountTable {
         }
         Ok((mount, cur, cleaned))
     }
+
+    /// 解析逻辑叶节点路径（仅校验父目录链路，不跟随叶节点本身的软链，供删除/重命名/移动安全处理软链与悬空软链）
+    pub fn resolve_logical_leaf_for_user(
+        &self,
+        mount_name: &str,
+        rel: &str,
+        user_root: &str,
+        user_readonly: bool,
+        allow_hidden: bool,
+    ) -> Result<(MountConfig, PathBuf, PathBuf, String), AppError> {
+        let mount = self.resolve_mount_for_user(mount_name, user_root, user_readonly)?;
+        let cleaned = clean_relative(rel)?;
+        if cleaned.is_empty() {
+            return Err(AppError::Forbidden("禁止直接操作根目录".into()));
+        }
+        if !allow_hidden && has_hidden_segment(&cleaned) {
+            return Err(AppError::Forbidden("Hidden items access denied".into()));
+        }
+        let canon_root = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone());
+        let (parent_rel, leaf) = match cleaned.rsplit_once('/') {
+            Some((p, l)) => (p, l),
+            None => ("", cleaned.as_str()),
+        };
+        let parent_full = if parent_rel.is_empty() {
+            canon_root.clone()
+        } else {
+            let (_, pf, _) =
+                self.resolve_for_user(mount_name, parent_rel, user_root, user_readonly, allow_hidden)?;
+            pf
+        };
+        let logical = parent_full.join(leaf);
+        if logical == canon_root || !logical.starts_with(&canon_root) {
+            return Err(AppError::Forbidden("Access denied".into()));
+        }
+        Ok((mount, canon_root, logical, cleaned))
+    }
 }
 
-fn verify_canonical_inside(canon_full: &Path, canon_root: &Path, allow_hidden: bool) -> Result<(), AppError> {
+pub fn verify_canonical_inside(canon_full: &Path, canon_root: &Path, allow_hidden: bool) -> Result<(), AppError> {
     let rel_real = canon_full
         .strip_prefix(canon_root)
         .map_err(|_| AppError::Forbidden("Access denied".into()))?;
@@ -174,6 +220,7 @@ pub fn is_forbidden_segment(seg: &str) -> bool {
         || low == ".env"
         || low.starts_with(".env.")
         || low == ".korafs_uploads"
+        || low == ".korafs-meta"
         || low.starts_with(".korafs_tmp_")
         || low.starts_with(".korafs_trash_")
 }

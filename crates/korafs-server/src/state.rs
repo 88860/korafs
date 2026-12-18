@@ -33,6 +33,7 @@ impl AppState {
             login_limiter: Arc::new(DashMap::new()),
             link_limiter: Arc::new(DashMap::new()),
             fs_events: tokio::sync::broadcast::channel::<String>(256).0,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
         };
         Self {
             hls: Arc::new(HlsManager::new(config.media.clone())),

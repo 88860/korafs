@@ -292,6 +292,18 @@ pub async fn stop_engine_daemon(engine: &str) {
     }
 }
 
+fn verify_elf_binary_file(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("读取二进制文件失败: {e}"))?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .map_err(|_| "下载的可执行文件不完整或已损坏".to_string())?;
+    if &magic != b"\x7fELF" {
+        return Err("下载的可执行文件不是有效的 Linux ELF 二进制，已拒绝覆盖安装".into());
+    }
+    Ok(())
+}
+
 async fn upgrade_static_qb(dst_bin: &Path) -> Result<String, String> {
     let arch_prefix = match std::env::consts::ARCH {
         "x86_64" => "x86_64",
@@ -308,11 +320,11 @@ async fn upgrade_static_qb(dst_bin: &Path) -> Result<String, String> {
     for u in &urls {
         match client.get(u).send().await {
             Ok(r) if r.status().is_success() => match r.bytes().await {
-                Ok(b) if b.len() > 1_000_000 => {
+                Ok(b) if b.len() > 1_000_000 && b.starts_with(b"\x7fELF") => {
                     data = Some(b.to_vec());
                     break;
                 }
-                Ok(_) => last_err = "下载的静态二进制不完整".into(),
+                Ok(_) => last_err = "下载的静态二进制不完整或格式无效".into(),
                 Err(e) => last_err = e.to_string(),
             },
             Ok(r) => last_err = format!("HTTP {}", r.status()),
@@ -430,6 +442,7 @@ async fn upgrade_static_aria2(dst_bin: &Path) -> Result<String, String> {
             }
             find_aria2c(&tmp_dir).ok_or("压缩包中未找到 aria2c 可执行文件")?
         };
+        verify_elf_binary_file(&src_bin)?;
         stop_engine_daemon("aria2").await;
         replace_binary_in_place(&src_bin, dst_bin).await
     }.await;
@@ -681,6 +694,7 @@ pub async fn install_or_upgrade_binary(engine: &str, upgrade: bool) -> Result<St
                 None
             }
             let src_bin = find_bin_recursive(&tmp_dir, arch).ok_or("压缩包中未找到 xlp 可执行文件")?;
+            verify_elf_binary_file(&src_bin)?;
             if upgrade {
                 stop_engine_daemon("xunlei").await;
             }

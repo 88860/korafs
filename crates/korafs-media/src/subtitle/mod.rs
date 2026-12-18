@@ -508,11 +508,14 @@ pub async fn serve_external_subtitle(
     }
     let raw = tokio::fs::read(&full).await?;
     let text = transform::normalize_to_utf8(&raw);
-    let shifted = if q.shift.abs() > 0.01 { transform::shift_vtt_or_srt(&text, q.shift) } else { text };
     if q.vtt == "1" || q.vtt.eq_ignore_ascii_case("true") {
-        let vtt_text = transform::to_webvtt(&core.config.media.ffmpeg_bin, &shifted, &ext).await;
+        let mut vtt_text = transform::to_webvtt(&core.config.media.ffmpeg_bin, &text, &ext).await;
+        if q.shift.abs() > 0.01 {
+            vtt_text = transform::shift_vtt_or_srt(&vtt_text, q.shift);
+        }
         return Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "text/vtt; charset=utf-8").body(Body::from(vtt_text)).unwrap());
     }
+    let shifted = if q.shift.abs() > 0.01 { transform::shift_vtt_or_srt(&text, q.shift) } else { text };
     Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "text/plain; charset=utf-8").body(Body::from(shifted)).unwrap())
 }
 
@@ -548,11 +551,21 @@ pub async fn apply_subtitle(
             "该字幕正文实际语种与所选目标语言不符，已自动拦截，请选择其他候选字幕".into(),
         ));
     }
-    let shifted = if req.shift.abs() > 0.01 { transform::shift_vtt_or_srt(&text, req.shift) } else { text };
-
     let ext = match req.format.to_lowercase().as_str() {
         "ass" | "ssa" | "vtt" | "srt" => req.format.to_lowercase(),
         _ => "srt".into(),
+    };
+    let mut vtt_content = transform::to_webvtt(&core.config.media.ffmpeg_bin, &text, &ext).await;
+    let has_shift = req.shift.abs() > 0.01;
+    if has_shift {
+        vtt_content = transform::shift_vtt_or_srt(&vtt_content, req.shift);
+    }
+    let (save_ext, save_body) = if has_shift && (ext == "ass" || ext == "ssa") {
+        ("vtt".to_string(), vtt_content.clone())
+    } else if has_shift {
+        (ext.clone(), transform::shift_vtt_or_srt(&text, req.shift))
+    } else {
+        (ext.clone(), text)
     };
 
     let should_save = req.save_beside_video.unwrap_or(core.config.subtitles.auto_save_beside_video);
@@ -563,24 +576,29 @@ pub async fn apply_subtitle(
         && !req.video_path.is_empty()
         && let Ok((mount, video_full, clean_rel)) = core.mounts.resolve_for_user(&req.mount, &req.video_path, &user.root_dir, user.readonly, user.can_access_hidden())
         && !mount.readonly
+        && !clean_rel.is_empty()
+        && video_full.is_file()
     {
+        let canon_root = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone());
         let stem = video_full.file_stem().and_then(|s| s.to_str()).unwrap_or("subtitle");
         let lang_tag = req.lang.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>();
         let suffix = if lang_tag.is_empty() { "sub".to_string() } else { lang_tag };
-        let sub_name = format!("{stem}.{suffix}.{ext}");
-        if let Some(parent) = video_full.parent() {
+        let sub_name = format!("{stem}.{suffix}.{save_ext}");
+        if let Some(parent) = video_full.parent()
+            && parent.starts_with(&canon_root)
+        {
             let target = parent.join(&sub_name);
-            if tokio::fs::write(&target, shifted.as_bytes()).await.is_ok() {
+            if target.starts_with(&canon_root) && tokio::fs::write(&target, save_body.as_bytes()).await.is_ok() {
+                core.emit_fs_change(&target);
                 let rel_dir = std::path::Path::new(&clean_rel).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 saved_path = Some(if rel_dir.is_empty() { sub_name } else { format!("{rel_dir}/{sub_name}") });
             }
         }
     }
 
-    let vtt_content = transform::to_webvtt(&core.config.media.ffmpeg_bin, &shifted, &ext).await;
     Ok(Json(serde_json::json!({
         "saved_path": saved_path,
-        "format": ext,
+        "format": save_ext,
         "vtt_content": vtt_content,
     })))
 }

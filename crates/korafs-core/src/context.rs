@@ -20,6 +20,7 @@ pub struct CoreState {
     pub login_limiter: Arc<DashMap<String, (u32, i64)>>,
     pub link_limiter: Arc<DashMap<String, (u32, i64)>>,
     pub fs_events: tokio::sync::broadcast::Sender<String>,
+    pub shutdown_token: CancellationToken,
 }
 
 /// 由 HTTP/HTTPS 监听层注入的不可伪造传输元信息
@@ -70,23 +71,99 @@ pub fn extract_client_ip_with_peer(
         if !crate::net::is_trusted_proxy_ip(norm_peer, trusted_proxies) {
             return norm_peer.to_string();
         }
-        let forwarded = extract_forwarded_client_ip(headers);
+        let forwarded = extract_forwarded_client_ip(headers, trusted_proxies);
         return forwarded.unwrap_or_else(|| norm_peer.to_string());
     }
-    extract_forwarded_client_ip(headers).unwrap_or_else(|| "local".to_string())
+    extract_forwarded_client_ip(headers, trusted_proxies).unwrap_or_else(|| "local".to_string())
 }
 
-fn extract_forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get("cf-connecting-ip")
-        .or_else(|| headers.get("true-client-ip"))
-        .or_else(|| headers.get("x-real-ip"))
-        .or_else(|| headers.get("x-forwarded-for"))
+fn parse_valid_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_brackets = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or(trimmed);
+    let ip: std::net::IpAddr = without_brackets.parse().ok()?;
+    Some(match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+        other => other,
+    })
+}
+
+fn extract_forwarded_client_ip(
+    headers: &axum::http::HeaderMap,
+    trusted_proxies: &[String],
+) -> Option<String> {
+    // 1. 优先采信 Nginx/Caddy 覆写的 X-Real-IP（非受信任代理地址直接返回，防止客户端伪造 CF-Connecting-IP 绕过限流）
+    let x_real = headers
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .map(str::to_string)
+        .and_then(parse_valid_ip);
+    if let Some(ip) = x_real
+        && !crate::net::is_trusted_proxy_ip(ip, trusted_proxies)
+    {
+        return Some(ip.to_string());
+    }
+
+    // 2. X-Forwarded-For 从右向左取首个非受信任代理的合法 IP（屏蔽客户端左侧伪造值）
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let mut last_valid = None;
+        for part in xff.rsplit(',') {
+            if let Some(ip) = parse_valid_ip(part) {
+                last_valid = Some(ip);
+                if !crate::net::is_trusted_proxy_ip(ip, trusted_proxies) {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+        if let Some(ip) = last_valid {
+            return Some(ip.to_string());
+        }
+    }
+
+    // 3. 仅当经由受信任边缘代理（如已显式信任 Cloudflare CIDR）时回退读取 CF-Connecting-IP / True-Client-IP
+    for key in ["cf-connecting-ip", "true-client-ip"] {
+        if let Some(ip) = headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(parse_valid_ip)
+        {
+            return Some(ip.to_string());
+        }
+    }
+
+    x_real.map(|ip| ip.to_string())
+}
+
+/// 带硬上限与过期清理的限流记账工具（防海量伪造 IP 触发 DashMap O(N²) / OOM）
+pub fn record_bounded_rate_limit(
+    map: &DashMap<String, (u32, i64)>,
+    key: &str,
+    now: i64,
+    window_secs: i64,
+    max_entries: usize,
+) -> (u32, i64) {
+    if map.len() >= max_entries && !map.contains_key(key) {
+        map.retain(|_, (_, since)| now - *since < window_secs);
+        if map.len() >= max_entries {
+            let to_drop: Vec<String> = map
+                .iter()
+                .take((max_entries / 8).max(1))
+                .map(|e| e.key().clone())
+                .collect();
+            for k in to_drop {
+                map.remove(&k);
+            }
+        }
+    }
+    let mut entry = map.entry(key.to_string()).or_insert((0, now));
+    if now - entry.1 >= window_secs {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+    *entry
 }
 
 pub fn extract_request_host(headers: &axum::http::HeaderMap) -> String {

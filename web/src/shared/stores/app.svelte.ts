@@ -215,7 +215,7 @@ export const DEFAULT_UI: UiConfig = {
   login_title: 'KoraFS',
   login_subtitle: '',
   login_notice: '',
-  login_button_text: '登录',
+  login_button_text: '',
 };
 
 function parseHexRgb(hex: string): [number, number, number] | null {
@@ -273,11 +273,21 @@ class AppStore {
     this.welcomeNoticeOpen = false;
   }
 
-  toggleQuickTheme() {
+  toggleQuickTheme(saveCache = true) {
     const nextId = this.theme === 'dark' ? 'porcelain_light' : 'carbon_dark';
     const preset = THEME_PRESETS.find((p) => p.id === nextId);
     if (preset) {
-      this.applyUi({ ...preset.config }, { saveCache: true });
+      // 仅切换亮/暗配色，保留用户配置的登录样式、壁纸图案与图标包
+      this.applyUi(
+        {
+          theme_preset: preset.config.theme_preset,
+          default_theme: preset.config.default_theme,
+          accent_color: preset.config.accent_color,
+          bg_color: preset.config.bg_color,
+          surface_color: preset.config.surface_color,
+        },
+        { saveCache }
+      );
     }
   }
 
@@ -353,7 +363,6 @@ class AppStore {
         rootStyle.setProperty('--text-primary', isLightSurface ? '#0f172a' : '#f3f4f6');
         rootStyle.setProperty('--text-secondary', isLightSurface ? '#475569' : '#a1a7b3');
         rootStyle.setProperty('--text-muted', isLightSurface ? '#64748b' : '#7c8391');
-        rootStyle.setProperty('--hairline', isLightSurface ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.08)');
         rootStyle.setProperty('--border-subtle', isLightSurface ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.075)');
         rootStyle.setProperty('--border-default', isLightSurface ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.115)');
         rootStyle.setProperty('--border-strong', isLightSurface ? 'rgba(15, 23, 42, 0.20)' : 'rgba(255, 255, 255, 0.20)');
@@ -361,7 +370,7 @@ class AppStore {
         rootStyle.setProperty('--surface-hover', isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.045)');
         rootStyle.setProperty('--surface-active', isLightSurface ? 'rgba(15, 23, 42, 0.075)' : 'rgba(255, 255, 255, 0.085)');
       } else {
-        for (const prop of ['--text-primary', '--text-secondary', '--text-muted', '--hairline', '--border-subtle', '--border-default', '--border-strong', '--surface-subtle', '--surface-hover', '--surface-active']) {
+        for (const prop of ['--text-primary', '--text-secondary', '--text-muted', '--border-subtle', '--border-default', '--border-strong', '--surface-subtle', '--surface-hover', '--surface-active']) {
           rootStyle.removeProperty(prop);
         }
       }
@@ -383,18 +392,6 @@ class AppStore {
       rootStyle.setProperty(
         '--surface-toolbar-glass',
         `rgba(${toolbarRgb[0]}, ${toolbarRgb[1]}, ${toolbarRgb[2]}, ${unifiedAlpha})`
-      );
-      rootStyle.setProperty(
-        '--surface-toast',
-        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${unifiedAlpha})`
-      );
-      rootStyle.setProperty(
-        '--glass-border',
-        isLightSurface ? 'rgba(255, 255, 255, 0.54)' : 'rgba(255, 255, 255, 0.12)'
-      );
-      rootStyle.setProperty(
-        '--glass-highlight',
-        isLightSurface ? 'rgba(255, 255, 255, 0.76)' : 'rgba(255, 255, 255, 0.11)'
       );
       rootStyle.setProperty(
         '--bg-scrim',
@@ -461,8 +458,11 @@ class AppStore {
   settingsCache: any = null;
   dlStatusesCache: Record<string, any> | null = null;
   xunleiAuthCache: any = null;
-  dlEnginesCache: string[] | null = null;
-  dlDefaultsCache: { qb: string; aria2: string; transmission: string; xunlei: string } | null = null;
+  private sessionResetHooks = new Set<() => void>();
+
+  registerSessionReset(fn: () => void) {
+    this.sessionResetHooks.add(fn);
+  }
 
   private dirKey(mount: string, path: string): string {
     return `${mount}::${path}`;
@@ -517,11 +517,9 @@ class AppStore {
     this.settingsCache = null;
     this.dlStatusesCache = null;
     this.xunleiAuthCache = null;
-    this.dlEnginesCache = null;
-    this.dlDefaultsCache = null;
   }
 
-  /** 退出登录或会话失效时彻底清空用户视图状态与私有缩略图缓存，防止跨账号残留 */
+  /** 退出登录或会话失效时彻底清空用户视图状态、任务/上传队列与私有缩略图缓存，防止跨账号残留 */
   resetSession() {
     this.user = null;
     this.activeTab = 'files';
@@ -537,7 +535,13 @@ class AppStore {
     this.bottomBarActive = false;
     this.taskSheetOpen = false;
     this.welcomeNoticeOpen = false;
+    this.dismissedJobIds = new Set();
     this.backHandler = null;
+    for (const fn of this.sessionResetHooks) {
+      try {
+        fn();
+      } catch {}
+    }
     this.clearAllPageCaches();
     clearAllThumbCache();
   }
