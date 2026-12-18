@@ -215,6 +215,7 @@ pub async fn create_share(
             .bind(user.user_id)
             .execute(&core.db)
             .await?;
+        core.dl_dedup.retain(|(t, _), _| t != &tok);
         tok
     } else {
         let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);

@@ -303,6 +303,11 @@ pub async fn auto_provision_enabled(
         if let Some(bin) = tr_bin {
             let tr_dir = base_dir.join("transmission");
             let _ = std::fs::create_dir_all(&tr_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tr_dir, std::fs::Permissions::from_mode(0o700));
+            }
             let settings_file = tr_dir.join("settings.json");
             let settings = serde_json::json!({
                 "download-dir": cfg.transmission.save_path,
