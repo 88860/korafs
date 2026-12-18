@@ -736,4 +736,6 @@ export const EN: Record<string, string> = {
   'player.scScreen': 'Fullscreen / PiP / Fit mode',
   'player.scTools': 'Subtitles / Screenshot / Info',
   'player.scPlaylist': 'Previous / Next episode',
+  'settings.dlNewVerBadge': 'New v{ver}',
+  'settings.dlUpdateNow': 'Update',
 };

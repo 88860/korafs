@@ -737,4 +737,6 @@ export const ZH_TW: Record<string, string> = {
   'player.scScreen': '全螢幕 / 畫中畫 / 畫面填滿',
   'player.scTools': '字幕 / 截圖 / 播放資訊',
   'player.scPlaylist': '上一集 / 下一集',
+  'settings.dlNewVerBadge': '新版本 v{ver}',
+  'settings.dlUpdateNow': '立即更新',
 };

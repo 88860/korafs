@@ -88,7 +88,7 @@
 
   let loading = $state(true);
   let banner = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
-  let appVersion = $state('v1.2.0');
+  let appVersion = $state('v1.2.1');
 
   // 界面语言、图案背景、自定义壁纸、图标主题与站点图标
   let uiDraft = $state<UiConfig>({ ...DEFAULT_UI });
@@ -334,6 +334,9 @@
     release_url: string;
   }
   let dlVersions = $state<Record<string, DownloaderVersionInfo>>({});
+  const dlUpdatableCount = $derived(
+    (['qb', 'aria2', 'transmission', 'xunlei'] as const).filter((k) => Boolean(dlStatuses[k]?.installed && dlVersions[k]?.has_update)).length
+  );
   let checkingDlVersions = $state(false);
   let updatingDlEngine = $state<string | null>(null);
   let uninstallingDlEngine = $state<string | null>(null);
@@ -1137,7 +1140,7 @@
     try {
       const [res, health] = await Promise.all([
         api<any>('/settings'),
-        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.2.0' })),
+        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.2.1' })),
       ]);
       if (health.version) appVersion = health.version;
       appStore.settingsCache = res;
@@ -2370,6 +2373,15 @@
                   {/if}
                 </div>
                 <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {#if dlUpdatableCount > 0}
+                    <span
+                      data-dl-updates-banner="true"
+                      class="inline-flex h-7.5 items-center gap-1.5 rounded-full bg-amber-500/15 px-3 text-[11px] font-semibold text-amber-600 ring-1 ring-amber-500/35 dark:bg-amber-400/15 dark:text-amber-300 dark:ring-amber-400/35"
+                    >
+                      <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 dark:bg-amber-300"></span>
+                      <span>{appStore.t('settings.dlUpdatesFound', { n: dlUpdatableCount })}</span>
+                    </span>
+                  {/if}
                   <button
                     type="button"
                     onclick={checkDownloaderVersions}
@@ -2387,8 +2399,8 @@
                   { id: 'xunlei' as const, name: appStore.t('dl.engineXunlei'), tag: appStore.t('settings.xunleiTag'), enabled: xlEnabled, st: xlSt },
                 ] as card (card.id)}
                   {@const stg = dlStageLabel(card.id)}
-                  {@const hasUpd = Boolean(dlVersions[card.id]?.has_update)}
-                  <div class="flex min-w-0 flex-col justify-between gap-3 rounded-2xl p-4 text-xs transition-all duration-200 {card.enabled ? 'bg-[var(--accent-10)]' : 'bg-black/[0.03] hover:bg-black/[0.045] dark:bg-white/[0.04] dark:hover:bg-white/[0.06]'}">
+                  {@const hasUpd = Boolean(card.st?.installed && dlVersions[card.id]?.has_update)}
+                  <div class="flex min-w-0 flex-col justify-between gap-3 rounded-2xl p-4 text-xs transition-all duration-200 {hasUpd ? 'ring-1.5 ring-amber-500/50 dark:ring-amber-400/45' : ''} {card.enabled ? 'bg-[var(--accent-10)]' : 'bg-black/[0.03] hover:bg-black/[0.045] dark:bg-white/[0.04] dark:hover:bg-white/[0.06]'}">
                     <div class="flex items-center justify-between gap-2">
                       <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                         <span class="text-[13.5px] font-semibold">{card.name}</span>
@@ -2399,6 +2411,11 @@
                               <ActivitySpinner class="h-3 w-3" />
                             {/if}
                             {stg.text}
+                          </span>
+                        {:else if hasUpd}
+                          <span class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 ring-1 ring-amber-500/35 dark:bg-amber-400/15 dark:text-amber-300 dark:ring-amber-400/35">
+                            <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 dark:bg-amber-300"></span>
+                            {appStore.t('settings.dlNewVerBadge', { ver: dlVersions[card.id]?.latest_version || '' })}
                           </span>
                         {/if}
                       </div>
@@ -2457,28 +2474,48 @@
                         </div>
                       {/if}
 
-                      <button
-                        type="button"
-                        onclick={() => (activeSubPanel = { kind: 'downloader_detail', engine: card.id })}
-                        class="k-tap flex w-full items-center justify-between gap-2 rounded-xl bg-black/[0.035] px-3 py-2 text-left transition-colors hover:bg-black/[0.06] dark:bg-white/[0.05] dark:hover:bg-white/[0.08]"
-                      >
-                        <div class="min-w-0 truncate text-[11px] opacity-75">
-                          {#if !card.st && dlEngineLoading[card.id]}
-                            {appStore.t('settings.checkingStatus')}
-                          {:else}
-                            <span class="font-mono">{card.st?.installed_version ? `v${card.st.installed_version}` : card.st?.installed ? appStore.t('settings.installedTag') : appStore.t('settings.notInstalledTag')}</span>
-                            {#if hasUpd}
-                              · <span class="font-medium text-[var(--accent)]">v{dlVersions[card.id]?.latest_version}</span>
-                            {:else if dlVersions[card.id]?.latest_version && card.st?.installed_version}
-                              · <span class="text-emerald-500 dark:text-emerald-400">{appStore.t('settings.dlLatestBadge')}</span>
+                      <div class="flex w-full items-center gap-1.5 rounded-xl {hasUpd ? 'bg-amber-500/[0.08] ring-1 ring-amber-500/30 dark:bg-amber-400/[0.08] dark:ring-amber-400/30' : 'bg-black/[0.035] dark:bg-white/[0.05]'} px-2.5 py-1.5">
+                        <button
+                          type="button"
+                          onclick={() => (activeSubPanel = { kind: 'downloader_detail', engine: card.id })}
+                          class="k-tap flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-0.5 py-0.5 text-left transition-colors hover:opacity-100"
+                        >
+                          <div class="min-w-0 truncate text-[11px]">
+                            {#if !card.st && dlEngineLoading[card.id]}
+                              <span class="opacity-70">{appStore.t('settings.checkingStatus')}</span>
+                            {:else}
+                              <span class="font-mono opacity-75">{card.st?.installed_version ? `v${card.st.installed_version}` : card.st?.installed ? appStore.t('settings.installedTag') : appStore.t('settings.notInstalledTag')}</span>
+                              {#if hasUpd}
+                                <span class="mx-1 opacity-45">→</span><span class="font-mono font-semibold text-amber-600 dark:text-amber-300">v{dlVersions[card.id]?.latest_version}</span>
+                              {:else if dlVersions[card.id]?.latest_version && card.st?.installed_version}
+                                <span class="mx-1 opacity-45">·</span><span class="text-emerald-600 dark:text-emerald-400">{appStore.t('settings.dlLatestBadge')}</span>
+                              {/if}
                             {/if}
+                          </div>
+                          {#if !hasUpd}
+                            <span class="flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[var(--accent)]">
+                              <span>{appStore.t('settings.paramsBtn')}</span>
+                              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6" /></svg>
+                            </span>
                           {/if}
-                        </div>
-                        <span class="flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[var(--accent)]">
-                          <span>{appStore.t('settings.paramsBtn')}</span>
-                          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6" /></svg>
-                        </span>
-                      </button>
+                        </button>
+                        {#if hasUpd}
+                          <button
+                            type="button"
+                            disabled={updatingDlEngine === card.id || uninstallingDlEngine === card.id}
+                            onclick={() => askInstallOrUpdateDownloader(card.id, true)}
+                            class="k-pill k-tap h-6.5 shrink-0 rounded-full bg-[var(--accent)] px-2.5 text-[10.5px] font-semibold text-white shadow-xs transition hover:brightness-110 disabled:opacity-45"
+                          >{updatingDlEngine === card.id ? appStore.t('settings.stUpdating') : appStore.t('settings.dlUpdateNow')}</button>
+                          <button
+                            type="button"
+                            onclick={() => (activeSubPanel = { kind: 'downloader_detail', engine: card.id })}
+                            class="k-tap flex h-6.5 shrink-0 items-center gap-0.5 rounded-full px-1.5 text-[11px] font-medium text-[var(--accent)] hover:bg-black/5 dark:hover:bg-white/10"
+                            title={appStore.t('settings.paramsBtn')}
+                          >
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6" /></svg>
+                          </button>
+                        {/if}
+                      </div>
                     </div>
                   </div>
                 {/each}
@@ -3351,8 +3388,9 @@
         {:else if activeSubPanel.kind === 'downloader_detail'}
           {@const eng = activeSubPanel.engine}
           {@const engSt = eng === 'qb' ? qbSt : eng === 'aria2' ? a2St : eng === 'transmission' ? trSt : xlSt}
+          {@const engHasUpd = Boolean(engSt?.installed && dlVersions[eng]?.has_update)}
           <!-- 版本与安装/卸载状态栏 -->
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-black/[0.035] px-3.5 py-2.5 dark:bg-white/[0.05]">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 {engHasUpd ? 'bg-amber-500/[0.08] ring-1 ring-amber-500/35 dark:bg-amber-400/[0.08] dark:ring-amber-400/35' : 'bg-black/[0.035] dark:bg-white/[0.05]'}">
             <div class="flex flex-wrap items-center gap-2 text-[11.5px]">
               {#if !engSt && dlEngineLoading[eng]}
                 <span class="inline-flex items-center gap-1.5 opacity-60">
@@ -3361,7 +3399,12 @@
                 </span>
               {:else}
                 <span class="opacity-70">{appStore.t('settings.versionLabel')} <strong class="font-mono font-medium opacity-100">{engSt?.installed_version ? `v${engSt.installed_version}` : engSt?.installed ? appStore.t('settings.installedTag') : appStore.t('settings.notInstalledTag')}</strong></span>
-                {#if dlVersions[eng]?.latest_version}
+                {#if engHasUpd && dlVersions[eng]?.latest_version}
+                  <span class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-amber-600 ring-1 ring-amber-500/35 dark:bg-amber-400/15 dark:text-amber-300 dark:ring-amber-400/35">
+                    <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 dark:bg-amber-300"></span>
+                    {appStore.t('settings.dlNewVerBadge', { ver: dlVersions[eng]?.latest_version || '' })}
+                  </span>
+                {:else if dlVersions[eng]?.latest_version}
                   <span class="opacity-55">{appStore.t('settings.latestTag', { ver: dlVersions[eng]?.latest_version || '' })}</span>
                 {/if}
               {/if}

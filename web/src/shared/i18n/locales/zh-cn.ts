@@ -754,4 +754,6 @@ export const ZH_CN: Record<string, string> = {
   'player.scScreen': '全屏 / 画中画 / 画面填充',
   'player.scTools': '字幕 / 截图 / 播放信息',
   'player.scPlaylist': '上一集 / 下一集',
+  'settings.dlNewVerBadge': '新版本 v{ver}',
+  'settings.dlUpdateNow': '立即更新',
 };
