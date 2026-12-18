@@ -257,6 +257,9 @@ pub(crate) async fn get_downloaders_status(
     })))
 }
 
+/// 独立串行化下载器启停/安装/更新/卸载操作，杜绝持 `live_config.write()` 跨长耗时网络下载导致全站 HTTP 阻塞
+static DOWNLOADER_OP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn apply_downloaders_settings(
     user: AuthUser,
     State(core): State<CoreState>,
@@ -274,17 +277,21 @@ pub(crate) async fn apply_downloaders_settings(
         .map(|m| m.path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "./data/files".into());
 
-    let mut cfg = core.live_config.write().await;
-    apply_downloader_req_fields(&mut cfg.downloaders, req);
+    let _op_guard = DOWNLOADER_OP_LOCK.lock().await;
+    let mut dl_next = core.live_config.read().await.downloaders.clone();
+    apply_downloader_req_fields(&mut dl_next, req);
     let provision = korafs_downloader::provision::apply_and_provision_enabled(
-        &mut cfg.downloaders,
+        &mut dl_next,
         &root_dir,
     )
     .await;
-    hub.reload(&cfg.downloaders);
-    cfg.save(&core.config_path).map_err(AppError::Internal)?;
-    let dl_snapshot = cfg.downloaders.clone();
-    drop(cfg);
+    {
+        let mut cfg = core.live_config.write().await;
+        cfg.downloaders = dl_next.clone();
+        hub.reload(&cfg.downloaders);
+        cfg.save(&core.config_path).map_err(AppError::Internal)?;
+    }
+    let dl_snapshot = dl_next;
 
     // 稍作等待让刚拉起的本机守护进程完成端口监听
     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
@@ -335,17 +342,21 @@ pub(crate) async fn install_single_downloader(
         .map(|m| m.path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "./data/files".into());
 
-    let mut cfg = core.live_config.write().await;
+    let _op_guard = DOWNLOADER_OP_LOCK.lock().await;
+    let mut dl_next = core.live_config.read().await.downloaders.clone();
     let res = korafs_downloader::provision::install_and_enable_engine(
-        &mut cfg.downloaders,
+        &mut dl_next,
         &root_dir,
         &engine,
     )
     .await;
-    hub.reload(&cfg.downloaders);
-    cfg.save(&core.config_path).map_err(AppError::Internal)?;
-    let dl_snapshot = cfg.downloaders.clone();
-    drop(cfg);
+    {
+        let mut cfg = core.live_config.write().await;
+        cfg.downloaders = dl_next.clone();
+        hub.reload(&cfg.downloaders);
+        cfg.save(&core.config_path).map_err(AppError::Internal)?;
+    }
+    let dl_snapshot = dl_next;
 
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let statuses = korafs_downloader::provision::inspect_statuses(&dl_snapshot, &root_dir).await;
@@ -373,14 +384,18 @@ pub(crate) async fn update_single_downloader(
         .map(|m| m.path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "./data/files".into());
 
-    let mut cfg = core.live_config.write().await;
+    let _op_guard = DOWNLOADER_OP_LOCK.lock().await;
+    let mut dl_next = core.live_config.read().await.downloaders.clone();
     let res =
-        korafs_downloader::provision::update_engine(&mut cfg.downloaders, &root_dir, &engine)
+        korafs_downloader::provision::update_engine(&mut dl_next, &root_dir, &engine)
             .await;
-    hub.reload(&cfg.downloaders);
-    let _ = cfg.save(&core.config_path);
-    let dl_snapshot = cfg.downloaders.clone();
-    drop(cfg);
+    {
+        let mut cfg = core.live_config.write().await;
+        cfg.downloaders = dl_next.clone();
+        hub.reload(&cfg.downloaders);
+        let _ = cfg.save(&core.config_path);
+    }
+    let dl_snapshot = dl_next;
 
     let statuses = korafs_downloader::provision::inspect_statuses(&dl_snapshot, &root_dir).await;
     Ok(Json(serde_json::json!({
@@ -407,12 +422,16 @@ pub(crate) async fn uninstall_single_downloader(
         .map(|m| m.path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "./data/files".into());
 
-    let mut cfg = core.live_config.write().await;
-    let res = korafs_downloader::provision::uninstall_engine(&mut cfg.downloaders, &engine).await;
-    hub.reload(&cfg.downloaders);
-    let _ = cfg.save(&core.config_path);
-    let dl_snapshot = cfg.downloaders.clone();
-    drop(cfg);
+    let _op_guard = DOWNLOADER_OP_LOCK.lock().await;
+    let mut dl_next = core.live_config.read().await.downloaders.clone();
+    let res = korafs_downloader::provision::uninstall_engine(&mut dl_next, &engine).await;
+    {
+        let mut cfg = core.live_config.write().await;
+        cfg.downloaders = dl_next.clone();
+        hub.reload(&cfg.downloaders);
+        let _ = cfg.save(&core.config_path);
+    }
+    let dl_snapshot = dl_next;
 
     let statuses = korafs_downloader::provision::inspect_statuses(&dl_snapshot, &root_dir).await;
     Ok(Json(serde_json::json!({

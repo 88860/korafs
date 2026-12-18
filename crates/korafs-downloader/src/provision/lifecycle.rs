@@ -60,12 +60,18 @@ pub async fn auto_provision_enabled(
             let prof_dir = base_dir.join("qb");
             let conf_dir = prof_dir.join("qBittorrent").join("config");
             let _ = std::fs::create_dir_all(&conf_dir);
+            // 清理历史可能残留的 qBittorrent 磁盘日志目录（SEC-07）
+            let _ = std::fs::remove_dir_all(prof_dir.join("qBittorrent").join("data").join("logs"));
+            if let Ok(home) = std::env::var("HOME") {
+                let _ = std::fs::remove_dir_all(std::path::PathBuf::from(home).join(".local/share/qBittorrent/logs"));
+            }
             let conf_file = conf_dir.join("qBittorrent.conf");
             let qb_trackers_ini = initial_trackers.join("\\n");
             let already = is_qb_http_service(&format!("http://{qb_addr}")).await;
             if !already {
                 let mut conf = format!(
-                    "[LegalNotice]\nAccepted=true\n\n\
+                    "[Meta]\nMigrationVersion=8\n\n\
+                     [LegalNotice]\nAccepted=true\n\n\
                      [BitTorrent]\n\
                      Session\\DefaultSavePath={}\n\
                      Session\\DHTEnabled=true\n\
@@ -94,7 +100,9 @@ pub async fn auto_provision_enabled(
                      Session\\ExportDirFin=\n\
                      Session\\InterfaceAddress=\n\n\
                      [Application]\n\
-                     FileLogger\\Enabled=false\n\n\
+                     FileLogger\\Enabled=false\n\
+                     FileLogger\\Backup=false\n\
+                     FileLogger\\DeleteOld=true\n\n\
                      [Preferences]\n\
                      WebUI\\Address=127.0.0.1\n\
                      WebUI\\Port={qb_port}\n\

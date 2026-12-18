@@ -98,10 +98,10 @@ fi
 # 3. 解压主程序与部署脚本（不覆盖已有 config.yaml 与 data/）
 tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
 install -m 0755 -o "${KORAFS_USER}" -g "${KORAFS_USER}" "${TMP_DIR}/korafs" "${KORAFS_HOME}/korafs"
-install -d -m 0755 -o "${KORAFS_USER}" -g "${KORAFS_USER}" "${KORAFS_HOME}/deploy"
+install -d -m 0755 -o root -g root "${KORAFS_HOME}/deploy"
 for f in korafs-prepare.sh korafs.service nginx.conf Caddyfile; do
   if [ -f "${TMP_DIR}/deploy/${f}" ]; then
-    install -m 0644 -o "${KORAFS_USER}" -g "${KORAFS_USER}" "${TMP_DIR}/deploy/${f}" "${KORAFS_HOME}/deploy/${f}"
+    install -m 0644 -o root -g root "${TMP_DIR}/deploy/${f}" "${KORAFS_HOME}/deploy/${f}"
   fi
 done
 chmod 0755 "${KORAFS_HOME}/deploy/korafs-prepare.sh"
@@ -180,7 +180,7 @@ if [ -n "${KORAFS_TLS_CERT}" ] && [ -n "${KORAFS_TLS_KEY}" ]; then
       if (in_server && !written) { print_tls() }
     }
   ' "${KORAFS_HOME}/config.yaml" > "${TMP_DIR}/config.yaml.new"
-  install -m 0640 -o "${KORAFS_USER}" -g "${KORAFS_USER}" "${TMP_DIR}/config.yaml.new" "${KORAFS_HOME}/config.yaml"
+  install -m 0600 -o "${KORAFS_USER}" -g "${KORAFS_USER}" "${TMP_DIR}/config.yaml.new" "${KORAFS_HOME}/config.yaml"
   TLS_CONFIGURED=1
   ok "原生 HTTPS 证书已就绪（端口 ${KORAFS_HTTPS_PORT}，HTTP 跳转: ${TLS_REDIRECT_BOOL}）。"
 fi

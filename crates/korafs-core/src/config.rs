@@ -165,6 +165,9 @@ pub struct ServerConfig {
     pub use_x_accel: bool,
     #[serde(default)]
     pub tls: TlsConfig,
+    /// 受信任反向代理 IP/CIDR 列表（留空时仅信任本机回环 127.0.0.1 / ::1）
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -203,7 +206,7 @@ pub struct MediaConfig {
     pub probe_workers: usize,
     #[serde(default = "default_thumbs_dir")]
     pub thumbs_dir: PathBuf,
-    #[serde(default = "default_workers")]
+    #[serde(default = "default_thumb_workers")]
     pub thumb_workers: usize,
     #[serde(default = "default_sevenzip")]
     pub sevenzip_bin: String,
@@ -216,6 +219,7 @@ fn default_hwaccel() -> String { "auto".into() }
 fn default_hls_tmp() -> PathBuf { PathBuf::from("/dev/shm/korafs-hls") }
 fn default_hls_timeout() -> u64 { 30 }
 fn default_workers() -> usize { 2 }
+fn default_thumb_workers() -> usize { 4 }
 fn default_thumbs_dir() -> PathBuf { PathBuf::from("./data/thumbs") }
 fn default_sevenzip() -> String { "7z".into() }
 fn default_max_extract_gb() -> u64 { 50 }
@@ -387,6 +391,7 @@ impl Config {
                 db_path: "./data/korafs.db".into(),
                 use_x_accel: false,
                 tls: TlsConfig::default(),
+                trusted_proxies: Vec::new(),
             },
             auth: AuthConfig {
                 jwt_secret: s1,
@@ -407,7 +412,7 @@ impl Config {
                 hls_idle_timeout_sec: default_hls_timeout(),
                 probe_workers: default_workers(),
                 thumbs_dir: default_thumbs_dir(),
-                thumb_workers: default_workers(),
+                thumb_workers: default_thumb_workers(),
                 sevenzip_bin: default_sevenzip(),
                 max_extract_gb: default_max_extract_gb(),
             },
@@ -442,14 +447,34 @@ impl Config {
         {
             return Err("auth.jwt_secret and auth.share_hmac_secret must be strong random secrets (>= 16 chars, not placeholder)".into());
         }
+        if cfg.auth.jwt_secret.len() < 32 || cfg.auth.share_hmac_secret.len() < 32 {
+            tracing::warn!("SEC-04: auth.jwt_secret / share_hmac_secret shorter than 32 chars; consider rotating to 64-hex random secrets");
+        }
+        if cfg.office.enabled
+            && (cfg.office.jwt_secret.starts_with("CHANGE_ME")
+                || (!cfg.office.jwt_secret.is_empty() && cfg.office.jwt_secret.len() < 16))
+        {
+            return Err("office.jwt_secret must be a strong secret (>= 16 chars, not placeholder) when OnlyOffice is enabled".into());
+        }
         Ok(cfg)
     }
 
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         use std::io::Write;
         let yaml = serde_yaml::to_string(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("yaml.tmp");
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.yaml");
+        let tmp = path.with_file_name(format!(".{fname}.tmp.{}", uuid::Uuid::new_v4().simple()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
         f.write_all(yaml.as_bytes()).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
@@ -459,6 +484,11 @@ impl Config {
             e.to_string()
         })?;
         drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()

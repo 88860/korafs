@@ -55,13 +55,18 @@ fn is_blocked_scanner_probe(raw_path: &str, raw_query: &str) -> bool {
         }
     }
 
-    if q_dec.contains("../")
-        || q_dec.contains("/..")
-        || q_dec.ends_with("..")
-        || q_dec.contains(".korafs_")
-        || q_dec.contains('\0')
-    {
+    // 逐参数按路径段精确比对 ".."，避免对包含 "..." 省略号的合法文件名（如 "Wait...txt"）产生 401 误杀
+    if q_dec.contains('\0') || q_dec.contains(".korafs_") {
         return true;
+    }
+    for kv in raw_query.split('&') {
+        let raw_val = kv.split_once('=').map(|(_, v)| v).unwrap_or(kv);
+        let v_dec = decode_percent_lossy(&decode_percent_lossy(raw_val))
+            .replace('\\', "/")
+            .to_lowercase();
+        if v_dec.split('/').any(|seg| seg == "..") {
+            return true;
+        }
     }
 
     const BLOCKED_PREFIXES: &[&str] = &[
@@ -74,6 +79,7 @@ fn is_blocked_scanner_probe(raw_path: &str, raw_query: &str) -> bool {
         "/wp-login",
         "/wp-includes",
         "/phpmyadmin",
+        "/phpinfo.php",
         "/actuator",
         "/server-status",
         "/cgi-bin",

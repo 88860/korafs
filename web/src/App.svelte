@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { api } from './shared/api/client';
+  import { api, setUnauthorizedHandler } from './shared/api/client';
   import { appStore, getEffectiveSiteIcon } from './shared/stores/app.svelte';
   import { uploadStore } from './shared/stores/uploads.svelte';
   import { backdropClose } from './shared/actions/backdrop';
@@ -130,6 +130,9 @@
       return;
     }
     if (currentDoc) {
+      if (appStore.backHandler?.()) {
+        return;
+      }
       closeCurrentDoc();
       return;
     }
@@ -177,6 +180,10 @@
   }
 
   onMount(async () => {
+    setUnauthorizedHandler(() => {
+      docParams = null;
+      appStore.resetSession();
+    });
     if (typeof window !== 'undefined') {
       // 主动刷新网页后清空所有页面数据缓存，切换至其他页面或目录时均重新从服务端加载
       const navEntry = performance.getEntriesByType?.('navigation')?.[0] as PerformanceNavigationTiming | undefined;
@@ -235,6 +242,7 @@
   });
 
   onDestroy(() => {
+    setUnauthorizedHandler(null);
     clearTimeout(promptTimer);
     clearTimeout(rearmTimer);
     clearTimeout(filesReturnTimer);
@@ -303,7 +311,7 @@
   {#if appStore.welcomeNoticeOpen && appStore.ui.login_notice}
     <div
       use:backdropClose={() => appStore.dismissWelcomeNotice()}
-      class="k-anim-backdrop fixed inset-0 z-[82] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+      class="k-anim-backdrop fixed inset-0 z-[82] flex items-center justify-center bg-black/55 p-4"
     >
       <div class="glass-float k-anim-sheet w-full max-w-sm space-y-3.5 rounded-xl p-5">
         <div class="flex items-center justify-between gap-2">

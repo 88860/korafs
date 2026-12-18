@@ -3,13 +3,13 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use korafs_core::config::TlsConfig;
 use korafs_core::error::AppError;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
 use rustls::sign::CertifiedKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -124,22 +124,16 @@ impl TlsManager {
         let port = if tls.https_port == 0 { 8443 } else { tls.https_port };
         let listen_host = extract_listen_host(listen_addr);
 
-        // 先热更新证书
-        self.resolver.set(Some(certified_key));
-
         let mut running = self.running.lock().await;
         let need_rebind = !matches!(running.as_ref(), Some(r) if !r.handle.is_finished() && r.port == port && r.listen_host == listen_host);
 
         if !need_rebind {
+            // 同端口原地热切换证书（零中断）
+            self.resolver.set(Some(certified_key));
             if let Ok(mut e) = self.last_error.write() {
                 *e = None;
             }
             return Ok(Some(info));
-        }
-
-        if let Some(old) = running.take() {
-            old.handle.abort();
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         }
 
         let router = self
@@ -148,6 +142,15 @@ impl TlsManager {
             .ok()
             .and_then(|g| g.clone())
             .ok_or_else(|| AppError::Internal("HTTPS 路由器尚未初始化".into()))?;
+
+        // 原子热切换：更换端口时先尝试绑定新端口，确认成功后再终止旧监听，避免绑定失败导致现网 HTTPS 断服
+        let same_endpoint = matches!(running.as_ref(), Some(r) if r.port == port && r.listen_host == listen_host);
+        if same_endpoint
+            && let Some(old) = running.take()
+        {
+            old.handle.abort();
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
 
         let listener = match bind_tls_listener(&listen_host, port) {
             Ok(l) => l,
@@ -160,6 +163,11 @@ impl TlsManager {
             }
         };
 
+        self.resolver.set(Some(certified_key));
+        if let Some(old) = running.take() {
+            old.handle.abort();
+        }
+
         let mut server_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(self.resolver.clone());
@@ -171,7 +179,7 @@ impl TlsManager {
         let handle = tokio::spawn(async move {
             tracing::info!("KoraFS HTTPS listener active on {}:{}", listen_host, port);
             loop {
-                let (tcp_stream, _peer) = match listener.accept().await {
+                let (tcp_stream, peer) = match listener.accept().await {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::debug!("HTTPS accept error: {}", e);
@@ -200,11 +208,16 @@ impl TlsManager {
                     let io = TokioIo::new(tls_stream);
                     let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                         let mut app = app.clone();
-                        // 标记为原生 HTTPS 请求，使 Cookie Secure、分享/WebDAV URL 与设置页链路诊断自动识别
+                        // 标记为原生 HTTPS 请求并注入真实 TCP 对端信息（防伪造头）
                         req.headers_mut()
                             .insert("x-forwarded-proto", hyper::header::HeaderValue::from_static("https"));
                         req.headers_mut()
                             .insert("x-korafs-direct-tls", hyper::header::HeaderValue::from_static("1"));
+                        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+                        req.extensions_mut().insert(korafs_core::context::RequestPeerInfo {
+                            peer_ip: peer.ip(),
+                            is_direct_tls: true,
+                        });
                         async move {
                             let axum_req = req.map(axum::body::Body::new);
                             app.call(axum_req).await
@@ -306,8 +319,7 @@ pub(crate) fn load_from_files(cert_path: &Path, key_path: &Path) -> Result<(Arc<
 
 pub(crate) fn read_cert_info_only(cert_path: &Path) -> Option<CertInfo> {
     let cert_pem = std::fs::read_to_string(cert_path).ok()?;
-    let mut reader = Cursor::new(cert_pem.as_bytes());
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     let leaf = certs.first()?;
@@ -339,7 +351,7 @@ fn write_atomic_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<
     let tmp_name = format!(
         ".{}.tmp.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("tls"),
-        std::process::id()
+        uuid::Uuid::new_v4().simple()
     );
     let tmp_path = path.with_file_name(tmp_name);
     let mut opts = std::fs::OpenOptions::new();
@@ -421,22 +433,26 @@ pub(crate) fn validate_and_parse_pem(
 ) -> Result<(Arc<CertifiedKey>, CertInfo), AppError> {
     ensure_crypto_provider();
 
-    let mut cert_reader = Cursor::new(cert_pem.trim().as_bytes());
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| AppError::BadRequest(format!("证书 PEM 格式无效: {e}")))?;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(cert_pem.trim().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::BadRequest(format!("证书 PEM 格式无效: {e}")))?;
     if certs.is_empty() {
         return Err(AppError::BadRequest(
             "未在证书内容中检测到有效的 X.509 CERTIFICATE 区块".into(),
         ));
     }
 
-    let mut key_reader = Cursor::new(key_pem.trim().as_bytes());
-    let private_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| AppError::BadRequest(format!("私钥 PEM 格式无效: {e}")))?
-        .ok_or_else(|| {
-            AppError::BadRequest("未在私钥内容中检测到有效的 PRIVATE KEY 区块".into())
-        })?;
+    let private_key: PrivateKeyDer<'static> =
+        match PrivateKeyDer::from_pem_slice(key_pem.trim().as_bytes()) {
+            Ok(k) => k,
+            Err(rustls::pki_types::pem::Error::NoItemsFound) => {
+                return Err(AppError::BadRequest(
+                    "未在私钥内容中检测到有效的 PRIVATE KEY 区块".into(),
+                ));
+            }
+            Err(e) => return Err(AppError::BadRequest(format!("私钥 PEM 格式无效: {e}"))),
+        };
 
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&private_key)
         .map_err(|_| AppError::BadRequest("不支持的私钥算法或私钥文件已损坏".into()))?;

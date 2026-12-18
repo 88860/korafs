@@ -10,8 +10,9 @@ Group=korafs
 WorkingDirectory=/opt/korafs
 Environment=HOME=/opt/korafs
 TimeoutStartSec=0
-AmbientCapabilities=CAP_DAC_OVERRIDE CAP_FOWNER CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_NET_BIND_SERVICE
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 SecureBits=noroot noroot-locked
 ExecStartPre=+/opt/korafs/deploy/korafs-prepare.sh
 ExecStart=/opt/korafs/korafs --config /opt/korafs/config.yaml

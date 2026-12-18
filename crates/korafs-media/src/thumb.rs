@@ -55,8 +55,8 @@ impl Drop for ForegroundGuard<'_> {
 impl ThumbManager {
     pub fn new(config: MediaConfig) -> Self {
         let _ = std::fs::create_dir_all(&config.thumbs_dir);
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        let max_workers = config.thumb_workers.max(1).min(cpus.max(1));
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let max_workers = config.thumb_workers.max(4).min(cpus.max(4));
         Self {
             sem: Semaphore::new(max_workers),
             max_workers,
@@ -563,9 +563,16 @@ pub async fn get_thumbnail(
             .body(Body::empty())
             .unwrap());
     }
-    let width = q.w.clamp(120, 1280);
+    // 将宽度量化到固定档位，防止恶意传入任意 w (120..1280) 造成 1000x 缓存与 CPU 放大
+    let width = match q.w.clamp(120, 1280) {
+        w if w <= 240 => 240,
+        w if w <= 360 => 360,
+        w if w <= 512 => 512,
+        w if w <= 768 => 768,
+        _ => 1024,
+    };
 
-    // SVG 等矢量图直接透传原图，无需经过 ffmpeg
+    // SVG 等矢量图直接透传原图，无需经过 ffmpeg（强制 CSP sandbox + nosniff 阻断同源脚本执行）
     if let Some("image/svg+xml") = direct_image_mime(&full)
         && meta.len() <= 8 * 1024 * 1024
     {
@@ -573,6 +580,8 @@ pub async fn get_thumbnail(
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/svg+xml")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
             .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
             .body(Body::from(bytes))
             .unwrap());
@@ -584,6 +593,15 @@ pub async fn get_thumbnail(
     let active_ext = match ensure_thumb_cached(&core, &thumbs, &full, &key, width).await? {
         EnsureThumbOutcome::Hit(ext) => Some(ext),
         EnsureThumbOutcome::Corrupt => {
+            // 15 秒内刚修改的大文件可能是预分配下载写入滞后，返回 425 而不误标永久损坏
+            if is_recently_modified(mtime, 15) {
+                return Ok(Response::builder()
+                    .status(StatusCode::TOO_EARLY)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("X-KoraFS-Thumb-Skip", "downloading")
+                    .body(Body::empty())
+                    .unwrap());
+            }
             thumbs.mark_corrupt(&full, size, mtime);
             return Ok(Response::builder()
                 .status(StatusCode::UNPROCESSABLE_ENTITY)

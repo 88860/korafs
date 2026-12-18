@@ -174,8 +174,10 @@ pub async fn delete_batch(
             .bind(now)
             .execute(&core.db)
             .await;
+            let cancel = CancellationToken::new();
+            core.task_tokens.insert(tid.clone(), cancel.clone());
             returned_task_id = Some(tid.clone());
-            Some(tid)
+            Some((tid, cancel))
         } else {
             None
         };
@@ -186,11 +188,14 @@ pub async fn delete_batch(
 
         tokio::spawn(async move {
             if staged_in_trash {
-                if let Some(ref tid) = bg_task_id {
+                if let Some((tid, cancel)) = bg_task_id {
                     let total_e = entries_to_purge.len().max(1);
                     let mut done_e: usize = 0;
                     let mut last_flush = std::time::Instant::now() - std::time::Duration::from_secs(2);
                     for (entry_path, is_dir) in entries_to_purge {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
                         if is_dir {
                             let _ = tokio::fs::remove_dir(&entry_path).await;
                         } else {
@@ -201,26 +206,34 @@ pub async fn delete_batch(
                             last_flush = std::time::Instant::now();
                             let pct = ((done_e as u128 * 100 / total_e as u128) as i64).clamp(0, 99);
                             let _ = sqlx::query(
-                                "UPDATE tasks SET status='running', progress=?1, message=?2, updated_at=?3 WHERE id=?4",
+                                "UPDATE tasks SET status='running', progress=?1, message=?2, updated_at=?3 WHERE id=?4 AND status='running'",
                             )
                             .bind(pct)
                             .bind(format!("正在删除 {label_target} ({done_e}/{total_e})"))
                             .bind(chrono::Utc::now().timestamp())
-                            .bind(tid)
+                            .bind(&tid)
                             .execute(&core_bg.db)
                             .await;
                         }
                     }
                     // 兜底确保暂存目录彻底清除
                     let _ = tokio::fs::remove_dir_all(&trash_dir).await;
+                    let (final_st, final_prog, final_msg) = if cancel.is_cancelled() {
+                        ("cancelled", 0, format!("已取消删除任务：{label_target}"))
+                    } else {
+                        ("done", 100, format!("已删除 {label_target}"))
+                    };
                     let _ = sqlx::query(
-                        "UPDATE tasks SET status='done', progress=100, message=?1, updated_at=?2 WHERE id=?3",
+                        "UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5 AND status='running'",
                     )
-                    .bind(format!("已删除 {label_target}"))
+                    .bind(final_st)
+                    .bind(final_prog)
+                    .bind(final_msg)
                     .bind(chrono::Utc::now().timestamp())
-                    .bind(tid)
+                    .bind(&tid)
                     .execute(&core_bg.db)
                     .await;
+                    core_bg.task_tokens.remove(&tid);
                 } else if let Err(e) = tokio::fs::remove_dir_all(&trash_dir).await {
                     tracing::warn!(path = %trash_dir.display(), error = %e, "Failed to purge staged trash directory");
                 }
@@ -413,15 +426,18 @@ async fn copy_recursive_staged(
 }
 
 pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req): Json<TransferPayload>) -> Result<Json<serde_json::Value>, AppError> {
-    let (_, src_full, _) = core.mounts.resolve_for_user(&req.src_mount, &req.src_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
-    let (dst_mount, raw_dst_full, _) = core.mounts.resolve_for_user(&req.dst_mount, &req.dst_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let (_, src_full, src_rel) = core.mounts.resolve_for_user(&req.src_mount, &req.src_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let (dst_mount, raw_dst_full, dst_rel) = core.mounts.resolve_for_user(&req.dst_mount, &req.dst_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
     if dst_mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
+    }
+    if src_rel.is_empty() || dst_rel.is_empty() {
+        return Err(AppError::BadRequest("源路径和目标路径不能为空".into()));
     }
     if !src_full.exists() {
         return Err(AppError::NotFound("源文件不存在".into()));
     }
-    if req.src_mount == req.dst_mount && raw_dst_full.starts_with(&src_full) && raw_dst_full != src_full {
+    if raw_dst_full.starts_with(&src_full) && raw_dst_full != src_full {
         return Err(AppError::BadRequest("不能将文件夹复制到其子目录中".into()));
     }
     let conflict = req.conflict.as_str();
@@ -452,7 +468,8 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
             let _ = tokio::fs::remove_file(&staging).await;
             return Err(e.into());
         }
-        if dst_full.exists() {
+        let overwritten = dst_full.exists();
+        if overwritten {
             let _ = remove_any(&dst_full).await;
         }
         if let Err(e) = tokio::fs::rename(&staging, &dst_full).await {
@@ -461,6 +478,10 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
         }
         invalidate_dir_cache_for(&dst_full);
         core.emit_fs_change(&dst_full);
+        if overwritten {
+            crate::stream::purge_shares_for_path(&core.db, &dst_mount.name, &dst_rel, &user.root_dir).await;
+            korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &dst_full).await;
+        }
         return Ok(Json(serde_json::json!({ "ok": true, "mode": "instant" })));
     }
 
@@ -480,19 +501,26 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
     let cancel = CancellationToken::new();
     core.task_tokens.insert(task_id.clone(), cancel.clone());
     let core_bg = core.clone();
+    let cp_dst_mount = dst_mount.name.clone();
+    let cp_user_root = user.root_dir.clone();
     let tid = task_id.clone();
 
     tokio::spawn(async move {
         let res = copy_recursive_staged(src_full, staging.clone(), &core_bg.db, &tid, &label, &cancel).await;
         let (st, prog, msg) = match res {
             Ok(()) if !cancel.is_cancelled() => {
-                if dst_full.exists() {
+                let overwritten = dst_full.exists();
+                if overwritten {
                     let _ = remove_any(&dst_full).await;
                 }
                 match tokio::fs::rename(&staging, &dst_full).await {
                     Ok(()) => {
                         invalidate_dir_cache_for(&dst_full);
                         core_bg.emit_fs_change(&dst_full);
+                        if overwritten {
+                            crate::stream::purge_shares_for_path(&core_bg.db, &cp_dst_mount, &dst_rel, &cp_user_root).await;
+                            korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
+                        }
                         ("done", 100, format!("复制完成：{name}"))
                     }
                     Err(_) => {
@@ -510,7 +538,7 @@ pub async fn copy_item(user: AuthUser, State(core): State<CoreState>, Json(req):
                 }
             }
         };
-        let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5")
+        let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5 AND status='running'")
             .bind(st)
             .bind(prog)
             .bind(msg)
@@ -538,13 +566,16 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
     if src_mount.readonly || dst_mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
+    if src_rel.is_empty() || dst_rel.is_empty() {
+        return Err(AppError::BadRequest("源路径和目标路径不能为空".into()));
+    }
     if !src_full.exists() {
         return Err(AppError::NotFound("源文件不存在或已被移动".into()));
     }
-    if req.src_mount == req.dst_mount && raw_dst_full == src_full {
+    if raw_dst_full == src_full {
         return Ok(Json(serde_json::json!({ "ok": true, "mode": "noop" })));
     }
-    if req.src_mount == req.dst_mount && raw_dst_full.starts_with(&src_full) {
+    if raw_dst_full.starts_with(&src_full) {
         return Err(AppError::BadRequest("不能将文件夹移动到自身或其子目录中".into()));
     }
     let conflict = req.conflict.as_str();
@@ -648,7 +679,7 @@ pub async fn move_item(user: AuthUser, State(core): State<CoreState>, Json(req):
                 }
             }
         };
-        let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5")
+        let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5 AND status='running'")
             .bind(st)
             .bind(prog)
             .bind(msg)
@@ -680,10 +711,13 @@ pub async fn transfer_batch(
         if dst_mount.readonly || (!is_copy && src_mount.readonly) {
             return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
         }
-        if req.src_mount == req.dst_mount && dst_full.starts_with(&src_full) && dst_full != src_full {
+        if src_rel.is_empty() || dst_rel.is_empty() {
+            return Err(AppError::BadRequest("源路径和目标路径不能为空".into()));
+        }
+        if dst_full.starts_with(&src_full) && dst_full != src_full {
             return Err(AppError::BadRequest(format!("不能将文件夹{verb}到其子目录中")));
         }
-        if !is_copy && req.src_mount == req.dst_mount && dst_full == src_full {
+        if !is_copy && dst_full == src_full {
             continue;
         }
         resolved.push((src_full, src_rel, dst_full, dst_rel));
@@ -794,7 +828,7 @@ pub async fn transfer_batch(
                         "skip" => {
                             done_count += 1;
                             let pct = (((idx + 1) * 100) / total).min(99) as i64;
-                            let _ = sqlx::query("UPDATE tasks SET progress=?1, message=?2, updated_at=?3 WHERE id=?4")
+                            let _ = sqlx::query("UPDATE tasks SET progress=?1, message=?2, updated_at=?3 WHERE id=?4 AND status='running'")
                                 .bind(pct)
                                 .bind(format!("{label} ({pct}%)"))
                                 .bind(chrono::Utc::now().timestamp())
@@ -857,7 +891,8 @@ pub async fn transfer_batch(
                 let staging = dst_full.with_file_name(format!(".korafs_tmp_bt_{}_{}", &tid[..8], idx));
                 match copy_recursive_staged(src_full.clone(), staging.clone(), &core_bg.db, &tid, &label, &cancel).await {
                     Ok(()) if !cancel.is_cancelled() => {
-                        if dst_full.exists() {
+                        let overwritten = dst_full.exists();
+                        if overwritten {
                             let _ = remove_any(&dst_full).await;
                         }
                         if tokio::fs::rename(&staging, &dst_full).await.is_ok() {
@@ -870,6 +905,9 @@ pub async fn transfer_batch(
                                 crate::stream::purge_shares_for_path(&core_bg.db, &src_mount_name, &src_rel, &user_root).await;
                                 crate::stream::purge_shares_for_path(&core_bg.db, &dst_mount_name, &dst_rel, &user_root).await;
                                 korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &src_full).await;
+                                korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
+                            } else if overwritten {
+                                crate::stream::purge_shares_for_path(&core_bg.db, &dst_mount_name, &dst_rel, &user_root).await;
                                 korafs_core::db::purge_thumbs_for_path(&core_bg.db, &core_bg.config.media.thumbs_dir, &dst_full).await;
                             }
                             true
@@ -892,7 +930,7 @@ pub async fn transfer_batch(
                 failed_count += 1;
             }
             let pct = (((idx + 1) * 100) / total).min(99) as i64;
-            let _ = sqlx::query("UPDATE tasks SET progress=?1, message=?2, updated_at=?3 WHERE id=?4")
+            let _ = sqlx::query("UPDATE tasks SET progress=?1, message=?2, updated_at=?3 WHERE id=?4 AND status='running'")
                 .bind(pct)
                 .bind(format!("{label} ({pct}%)"))
                 .bind(chrono::Utc::now().timestamp())
@@ -910,7 +948,7 @@ pub async fn transfer_batch(
         } else {
             ("done", 100, format!("{verb}完成：{total} 项"))
         };
-        let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5")
+        let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5 AND status='running'")
             .bind(st)
             .bind(prog)
             .bind(msg)

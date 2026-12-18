@@ -6,6 +6,7 @@
   import { copyText } from '../../shared/utils/clipboard';
   import { backdropClose } from '../../shared/actions/backdrop';
   import { portal } from '../../shared/actions/portal';
+  import { clearAllThumbCache } from '../../shared/actions/thumb';
   import FileIcon from '../../shared/components/FileIcon.svelte';
   import UserAvatar from '../../shared/components/UserAvatar.svelte';
   import ActivitySpinner from '../../shared/components/ActivitySpinner.svelte';
@@ -84,7 +85,7 @@
 
   let loading = $state(true);
   let banner = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
-  let appVersion = $state('v1.1.0');
+  let appVersion = $state('v1.1.1');
 
   // 界面语言、图案背景、自定义壁纸、图标主题与站点图标
   let uiDraft = $state<UiConfig>({ ...DEFAULT_UI });
@@ -432,7 +433,7 @@
     { name: 'Rust / Tokio / Axum / Socket2', license: 'MIT / Apache-2.0', role: appStore.lang === 'en' ? 'Backend server & routing' : appStore.lang === 'zh-tw' ? '後端服務與路由' : '后端服务与路由' },
     { name: 'SQLx / SQLite WAL + FTS5', license: 'MIT', role: appStore.lang === 'en' ? 'Concurrent metadata store & full-text search' : appStore.lang === 'zh-tw' ? '高並行本地中繼資料儲存與全文索引' : '高并发本地元数据存储与毫秒级全文索引' },
     { name: 'Svelte 5 / Vite / Tailwind CSS', license: 'MIT', role: appStore.lang === 'en' ? 'Responsive cross-device UI framework' : appStore.lang === 'zh-tw' ? '響應式跨終端介面框架' : '响应式跨终端界面框架' },
-    { name: 'hls.js / JASSUB', license: 'MIT / Apache-2.0', role: appStore.lang === 'en' ? 'Adaptive streaming, stats & ASS subtitle rendering' : appStore.lang === 'zh-tw' ? '全格式串流媒體、統計面板與字幕渲染' : '全格式流媒体、统计面板与字幕渲染' },
+    { name: 'hls.js', license: 'Apache-2.0', role: appStore.lang === 'en' ? 'Adaptive streaming & real-time playback stats' : appStore.lang === 'zh-tw' ? '全格式串流媒體與即時統計面板' : '全格式流媒体与实时统计面板' },
     { name: 'read-excel-file / JSZip', license: 'MIT', role: appStore.lang === 'en' ? 'In-browser Word / Excel / PPT preview & editing' : appStore.lang === 'zh-tw' ? '瀏覽器端安全零依賴 Word / Excel / PPT 預覽與編輯' : '浏览器端安全零依赖 Word / Excel / PPT 预览与编辑' },
     { name: 'FFmpeg (NVENC/QSV/VAAPI/RKMPP)', license: 'LGPL / GPL', role: appStore.lang === 'en' ? 'Hardware-accelerated transcoding & thumbnails' : appStore.lang === 'zh-tw' ? '宿主持硬體加速轉碼、抽軌與縮圖' : '宿主机硬件加速转码、抽轨与缩略图' },
     { name: '7-Zip', license: 'LGPL', role: appStore.lang === 'en' ? 'Multi-core streaming archives & preview' : appStore.lang === 'zh-tw' ? '多核串流壓縮、加密校驗與零落盤預覽' : '多核流式压缩、加密校验与零落盘预览' },
@@ -464,6 +465,10 @@
 
   function handleBack() {
     banner = null;
+    if (testResult) {
+      testResult = null;
+      return;
+    }
     if (loginPreviewOpen) {
       loginPreviewOpen = false;
       return;
@@ -1091,6 +1096,7 @@
       snapReady = true;
       loading = false;
       void api<{ version?: string }>('/health').then((h) => { if (h?.version) appVersion = h.version; }).catch(() => {});
+      sharesLoaded = true;
       void loadMyShares();
       return;
     }
@@ -1103,12 +1109,15 @@
     try {
       const [res, health] = await Promise.all([
         api<any>('/settings'),
-        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.1.0' })),
+        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.1.1' })),
       ]);
       if (health.version) appVersion = health.version;
       appStore.settingsCache = res;
       hydrateSettingsPayload(res);
       // 全量滚动设置页：后台并行预加载 WebDAV / 分享 / 账号列表，首屏零阻塞且滚动即见
+      webdavLoaded = true;
+      sharesLoaded = true;
+      usersLoaded = true;
       void Promise.allSettled([loadWebDav(), loadMyShares(), loadManagedUsers()]);
     } catch (err: unknown) {
       showBanner(appStore.err(err), 'err');
@@ -1129,6 +1138,8 @@
       });
       appStore.currentMount = 'root';
       appStore.currentPath = '';
+      appStore.invalidateDirCache();
+      clearAllThumbCache();
       savedRootDir = rootDir.trim();
       showBanner(appStore.t('settings.rootDirSaved'));
     } catch (err: unknown) {
@@ -1432,6 +1443,7 @@
       else if (engine === 'aria2') { aria2Enabled = false; aria2RpcUrl = ''; aria2Secret = ''; aria2HasSecret = false; }
       else if (engine === 'transmission') { trEnabled = false; trRpcUrl = ''; trUsername = ''; trPassword = ''; trHasPassword = false; }
       else if (engine === 'xunlei') { xlEnabled = false; xlUrl = 'http://127.0.0.1:7070'; xlSavePath = ''; xunleiAuth = null; appStore.xunleiAuthCache = null; xunleiAuthLoaded = false; showXunleiLoginModal = false; }
+      syncDlSnapshot();
       showBanner(res.result?.message || (res.ok ? appStore.t('settings.dlUninstalled') : appStore.t('settings.dlUninstallPartial')), res.ok ? 'ok' : 'err');
       void checkDownloaderVersions();
     } catch (err: unknown) {
@@ -1488,7 +1500,7 @@
     }
   }
 
-  function applyDownloaderSettings() {
+  async function applyDownloaderSettings() {
     const toInstall: string[] = [];
     if (qbEnabled && !dlStatuses['qb']?.installed) toInstall.push(dlNameMap.qb);
     if (aria2Enabled && !dlStatuses['aria2']?.installed) toInstall.push(dlNameMap.aria2);
@@ -1503,7 +1515,7 @@
       };
       return;
     }
-    void executeApplyDownloaderSettings();
+    await executeApplyDownloaderSettings();
   }
 
   async function executeApplyDownloaderSettings() {
@@ -1666,17 +1678,21 @@
   let davSnapReady = $state(false);
   let savingAllDirty = $state(false);
 
-  function syncCoreSnapshots() {
-    savedRootDir = rootDir.trim();
-    savedUsername = newUsername.trim();
-    savedUi = { ...uiDraft };
-    savedUiJson = JSON.stringify(uiDraft);
+  function syncDlSnapshot() {
     savedDl = {
       qbEnabled, qbUrl: qbUrl.trim(), qbUsername: qbUsername.trim(), qbSavePath: qbSavePath.trim(),
       aria2Enabled, aria2RpcUrl: aria2RpcUrl.trim(), aria2SavePath: aria2SavePath.trim(),
       trEnabled, trRpcUrl: trRpcUrl.trim(), trUsername: trUsername.trim(), trSavePath: trSavePath.trim(),
       xlEnabled, xlUrl: xlUrl.trim(), xlSavePath: xlSavePath.trim(),
     };
+  }
+
+  function syncCoreSnapshots() {
+    savedRootDir = rootDir.trim();
+    savedUsername = newUsername.trim();
+    savedUi = { ...uiDraft };
+    savedUiJson = JSON.stringify(uiDraft);
+    syncDlSnapshot();
     snapReady = true;
   }
 
@@ -1768,12 +1784,21 @@
   async function saveAllDirty() {
     if (savingAllDirty || !hasAnyDirty) return;
     savingAllDirty = true;
+    const errors: string[] = [];
+    const runStep = async (fn: () => Promise<void>) => {
+      banner = null;
+      await fn();
+      if (banner?.kind === 'err') errors.push(banner.text);
+    };
     try {
-      if (dirDirty) await saveDirectorySettings();
-      if (davDirty) await saveWebDav();
-      if (accountDirty) await saveAccountSettings();
-      if (uiDirty) await saveUiSettings();
-      if (dlDirty) applyDownloaderSettings();
+      if (dirDirty) await runStep(saveDirectorySettings);
+      if (davDirty) await runStep(saveWebDav);
+      if (accountDirty) await runStep(saveAccountSettings);
+      if (uiDirty) await runStep(saveUiSettings);
+      if (dlDirty) await runStep(applyDownloaderSettings);
+      if (errors.length > 0) {
+        showBanner(errors.join('；'), 'err');
+      }
     } finally {
       savingAllDirty = false;
     }
@@ -1947,9 +1972,14 @@
   });
 
   onDestroy(() => {
+    if (uiDirty && snapReady) {
+      appStore.applyUi(savedUi);
+    }
     appStore.bottomBarActive = false;
     if (appStore.backHandler === settingsBackHandler) appStore.backHandler = null;
     if (dlPollTimer) clearInterval(dlPollTimer);
+    clearTimeout(bannerTimer);
+    for (const t of Object.values(dlStageTimers)) clearTimeout(t);
     document.removeEventListener('visibilitychange', onSettingsVisChange);
   });
 </script>
@@ -1957,7 +1987,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (e.key === 'Escape' && appStore.activeTab === 'settings') {
-      if (loginPreviewOpen || dlActionConfirm || showXunleiLoginModal || hostDirPicker || activeSubPanel) {
+      if (testResult || loginPreviewOpen || dlActionConfirm || showXunleiLoginModal || hostDirPicker || activeSubPanel) {
         e.preventDefault();
         handleBack();
       }
@@ -2430,7 +2460,7 @@
                   tabindex="-1"
                   onclick={() => (testResult = null)}
                   onkeydown={(e) => { if (e.key === 'Escape') testResult = null; }}
-                  class="fixed inset-0 z-[92] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+                  class="fixed inset-0 z-[92] flex items-center justify-center bg-black/50 p-4"
                 >
                   <div
                     role="presentation"
@@ -2505,7 +2535,7 @@
                 tabindex="-1"
                 onclick={() => (showXunleiLoginModal = false)}
                 onkeydown={(e) => { if (e.key === 'Escape') showXunleiLoginModal = false; }}
-                class="fixed inset-0 z-[92] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+                class="fixed inset-0 z-[92] flex items-center justify-center bg-black/60 p-4"
               >
                 <div
                   role="presentation"
@@ -2818,7 +2848,7 @@
   <div
     use:portal
     use:backdropClose={() => (activeSubPanel = null)}
-    role="dialog" aria-modal="true" class="k-anim-backdrop fixed inset-0 z-[60] flex items-end justify-center bg-black/50 backdrop-blur-sm sm:items-center sm:p-4"
+    role="dialog" aria-modal="true" class="k-anim-backdrop fixed inset-0 z-[60] flex items-end justify-center bg-black/50 sm:items-center sm:p-4"
   >
     <div class="glass-float k-anim-sheet flex max-h-[86vh] w-full max-w-xl flex-col overflow-hidden rounded-t-3xl text-xs shadow-lg sm:rounded-xl">
       <!-- 二级子面板顶栏 -->
@@ -3723,7 +3753,7 @@
   <div
     use:portal
     use:backdropClose={() => (hostDirPicker = null)}
-    class="k-anim-backdrop fixed inset-0 z-[75] flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
+    class="k-anim-backdrop fixed inset-0 z-[75] flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
   >
     <div class="glass-float k-anim-sheet flex max-h-[82vh] w-full max-w-lg flex-col gap-3 rounded-t-3xl p-4 text-xs shadow-lg sm:rounded-xl sm:p-5">
       <div class="flex items-center justify-between gap-2">
@@ -3793,7 +3823,7 @@
     tabindex="-1"
     onclick={() => (dlActionConfirm = null)}
     onkeydown={(e) => { if (e.key === 'Escape') dlActionConfirm = null; }}
-    class="fixed inset-0 z-[95] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+    class="fixed inset-0 z-[95] flex items-center justify-center bg-black/55 p-4"
   >
     <div
       role="presentation"

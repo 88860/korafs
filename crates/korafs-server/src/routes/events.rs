@@ -14,35 +14,72 @@ pub(crate) async fn fs_events_sse(
     user: AuthUser,
     State(core): State<CoreState>,
 ) -> Response {
-    let is_admin = user.is_admin();
-    let allow_hidden = user.can_access_hidden();
-    let has_scoped_root = !user.root_dir.trim().is_empty();
+    use sqlx::Row;
+    let uid = user.user_id;
+    let initial_pw_hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?1")
+        .bind(uid)
+        .fetch_optional(&core.db)
+        .await
+        .ok()
+        .flatten();
     let rx = core.fs_events.subscribe();
-    let stream = futures_util::stream::unfold(rx, move |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(payload) => {
-                    let safe_payload = if is_admin {
-                        payload
-                    } else if has_scoped_root {
-                        // 隔离目录账号绝不暴露全局原始路径，仅下发通用刷新信号
-                        "*".to_string()
-                    } else if !allow_hidden && korafs_core::sandbox::has_hidden_segment(&payload) {
-                        continue;
-                    } else {
-                        payload
-                    };
-                    let ev = Event::default().event("fs").data(safe_payload);
-                    return Some((Ok::<Event, Infallible>(ev), rx));
+    let stream = futures_util::stream::unfold(
+        (rx, core, initial_pw_hash),
+        move |(mut rx, core, initial_pw_hash)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(payload) => {
+                        // 实时校验账号仍存在、密码未吊销，并获取最新权限快照（防止删号/改密/降权后长连接继续泄密）
+                        let Ok(Some(row)) = sqlx::query(
+                            "SELECT password_hash, role, root_dir, readonly, allow_hidden FROM users WHERE id = ?1",
+                        )
+                        .bind(uid)
+                        .fetch_optional(&core.db)
+                        .await
+                        else {
+                            return None;
+                        };
+                        let cur_hash: String = row.get("password_hash");
+                        if initial_pw_hash.as_deref() != Some(cur_hash.as_str()) {
+                            return None;
+                        }
+                        let role: String = row.get("role");
+                        let root_dir: String = row.get("root_dir");
+                        let readonly = row.get::<i64, _>("readonly") != 0 && role != "admin";
+                        let is_admin = role == "admin";
+                        let allow_hidden = is_admin || (!readonly && row.get::<i64, _>("allow_hidden") != 0);
+                        let has_scoped_root = !root_dir.trim().is_empty();
+
+                        // 剥离 "<mount>:" 前缀后再校验隐藏段与禁止段，根除顶层隐藏目录名（如 "root:.secret"）绕过过滤
+                        let rel_part = payload.split_once(':').map(|(_, r)| r).unwrap_or(&payload);
+                        if rel_part
+                            .split(['/', '\\'])
+                            .any(korafs_core::sandbox::is_forbidden_segment)
+                        {
+                            continue;
+                        }
+                        let safe_payload = if is_admin {
+                            payload
+                        } else if has_scoped_root {
+                            // 隔离目录账号绝不暴露全局原始路径，仅下发通用刷新信号
+                            "*".to_string()
+                        } else if !allow_hidden && korafs_core::sandbox::has_hidden_segment(rel_part) {
+                            continue;
+                        } else {
+                            payload
+                        };
+                        let ev = Event::default().event("fs").data(safe_payload);
+                        return Some((Ok::<Event, Infallible>(ev), (rx, core, initial_pw_hash)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let ev = Event::default().event("fs").data("*");
+                        return Some((Ok::<Event, Infallible>(ev), (rx, core, initial_pw_hash)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let ev = Event::default().event("fs").data("*");
-                    return Some((Ok::<Event, Infallible>(ev), rx));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
 
     let mut resp = Sse::new(stream)
         .keep_alive(

@@ -629,11 +629,14 @@ select.k-input option {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .k-view-enter, .k-overlay-in, .k-files-returning .k-files-surface, .k-settings-card, .k-anim-menu, .k-anim-backdrop, .k-anim-sheet, .k-anim-rise, .k-anim-modal, .k-anim-pop, .k-dir-enter, .k-dir-back {
-    animation: none;
+  html {
+    scroll-behavior: auto;
   }
-  .k-tap, .glass-panel, .glass-toolbar, .k-input, .k-cv-row, .k-cv-card {
-    transition: none;
+  .k-view-enter, .k-overlay-in, .k-files-returning .k-files-surface, .k-settings-card, .k-anim-menu, .k-anim-backdrop, .k-anim-sheet, .k-anim-rise, .k-anim-modal, .k-anim-pop, .k-dir-enter, .k-dir-back {
+    animation: none !important;
+  }
+  .k-tap, .glass-panel, .glass-toolbar, .k-input, .k-pill, .k-btn-primary, .k-cv-row, .k-cv-card, .k-cv-dl-card {
+    transition: none !important;
   }
 }
 

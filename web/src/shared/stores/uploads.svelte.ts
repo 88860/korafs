@@ -44,11 +44,16 @@ async function apiRetry<T>(path: string, init?: RequestInit): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     let res: Response;
     try {
+      const { headers: customHeaders, ...restInit } = init || {};
+      const mergedHeaders = new Headers(customHeaders);
+      if (!mergedHeaders.has('Content-Type') && !(restInit.body instanceof FormData)) {
+        mergedHeaders.set('Content-Type', 'application/json');
+      }
       res = await fetch(`/api/v1${path}`, {
         credentials: 'include',
         cache: 'no-store',
-        headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-        ...init,
+        ...restInit,
+        headers: mergedHeaders,
       });
     } catch (err) {
       if (attempt < backoffs.length) {
@@ -612,7 +617,17 @@ class UploadManager {
       return;
     }
 
-    if (initRes.skipped || (job.status as string) === 'cancelled') {
+    if ((job.status as string) === 'cancelled') {
+      if (initRes.upload_id && initRes.upload_id !== 'skipped') {
+        fetch(`/api/v1/fs/upload/${encodeURIComponent(initRes.upload_id)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+        }).catch(() => {});
+      }
+      this.jobs = this.jobs.filter((j) => j.id !== job.id);
+      return;
+    }
+    if (initRes.skipped) {
       this.jobs = this.jobs.filter((j) => j.id !== job.id);
       return;
     }

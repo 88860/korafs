@@ -39,36 +39,47 @@ pub struct UploadSessionInfo {
     pub received_chunks: Vec<i64>,
 }
 
-fn list_disk_chunks(part_dir: &std::path::Path, total: i64) -> Vec<i64> {
-    let mut out = Vec::new();
+async fn list_disk_chunks_async(part_dir: std::path::PathBuf, total: i64) -> Vec<i64> {
     if total <= 0 {
-        return out;
+        return Vec::new();
     }
-    for idx in 0..total {
-        if part_dir.join(format!("{idx:06}.ok")).is_file() {
-            out.push(idx);
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&part_dir) else {
+            return out;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if let Some(stem) = s.strip_suffix(".ok")
+                && let Ok(idx) = stem.parse::<i64>()
+                && idx >= 0
+                && idx < total
+            {
+                out.push(idx);
+            }
         }
-    }
-    out
+        out.sort_unstable();
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn write_chunk_and_mark(part_dir: &std::path::Path, idx: i64, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    // 若上传会话已被 abort_upload 销毁，禁止自动重建孤儿目录
+    if !part_dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Upload session aborted or removed",
+        ));
+    }
     let data_bin = part_dir.join("data.bin");
-    let open = || {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&data_bin)
-    };
-    let file = match open() {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(part_dir)?;
-            open()?
-        }
-        Err(e) => return Err(e),
-    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&data_bin)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -193,10 +204,11 @@ pub async fn init_upload(
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
     let now = chrono::Utc::now().timestamp();
+    // 严格持久化已解析的规范挂载名（严禁原样落库 req.mount，防止 "dir:" 前缀注入）
     let stored_mount = if !user.root_dir.trim().is_empty() {
         format!("dir:{}", user.root_dir.trim())
     } else {
-        req.mount.clone()
+        mount.name.clone()
     };
 
     // 1. 优先恢复同一用户同一目标文件未过期的断点续传会话
@@ -215,7 +227,7 @@ pub async fn init_upload(
         let upload_id: String = row.get("id");
         let total_chunks: i64 = row.get("total_chunks");
         let part_dir = mount.path.join(".korafs_uploads").join(&upload_id);
-        let received_chunks = list_disk_chunks(&part_dir, total_chunks);
+        let received_chunks = list_disk_chunks_async(part_dir, total_chunks).await;
         return Ok(Json(UploadSessionInfo {
             upload_id,
             final_path: clean_rel,
@@ -241,7 +253,7 @@ pub async fn init_upload(
                 }));
             }
             "rename" => {
-                clean_rel = next_available_rel_path(&core.mounts, &req.mount, &clean_rel, &user.root_dir, user.can_access_hidden())?;
+                clean_rel = next_available_rel_path(&core.mounts, &mount.name, &clean_rel, &user.root_dir, user.can_access_hidden())?;
             }
             _ => {
                 return Err(AppError::Conflict("FILE_EXISTS".into()));
@@ -250,10 +262,16 @@ pub async fn init_upload(
     }
 
     const MAX_UPLOAD_SIZE: i64 = 1_099_511_627_776; // 1 TiB
+    const MAX_CHUNKS: u64 = 32_768;
     if req.total_size < 0 || req.total_size > MAX_UPLOAD_SIZE {
         return Err(AppError::BadRequest("上传文件大小超出允许范围".into()));
     }
-    let chunk_size = req.chunk_size.clamp(256 * 1024, 32 * 1024 * 1024);
+    let min_chunk_for_cap = if req.total_size > 0 {
+        (req.total_size as u64).div_ceil(MAX_CHUNKS) as i64
+    } else {
+        256 * 1024
+    };
+    let chunk_size = req.chunk_size.max(min_chunk_for_cap).clamp(256 * 1024, 32 * 1024 * 1024);
     let total_chunks = if req.total_size == 0 {
         0
     } else {
@@ -307,10 +325,10 @@ pub async fn get_upload_status(
     }
     let mount_col: String = row.get("mount");
     let total_chunks: i64 = row.get("total_chunks");
-    let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user);
+    let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user)?;
     let received_chunks = if let Ok((mount, _, _)) = core.mounts.resolve_for_user(eff_mount, "", eff_root, true, false) {
         let part_dir = mount.path.join(".korafs_uploads").join(&upload_id);
-        list_disk_chunks(&part_dir, total_chunks)
+        list_disk_chunks_async(part_dir, total_chunks).await
     } else {
         vec![]
     };
@@ -324,11 +342,14 @@ pub async fn get_upload_status(
     }))
 }
 
-fn resolve_session_mount<'a>(mount_col: &'a str, user: &'a AuthUser) -> (&'a str, &'a str) {
+fn resolve_session_mount<'a>(mount_col: &'a str, user: &'a AuthUser) -> Result<(&'a str, &'a str), AppError> {
     if let Some(dir) = mount_col.strip_prefix("dir:") {
-        ("root", dir)
+        if !user.is_admin() && user.root_dir.trim() != dir {
+            return Err(AppError::Forbidden("上传会话目录与当前账号权限不匹配".into()));
+        }
+        Ok(("root", dir))
     } else {
-        (mount_col, user.root_dir.as_str())
+        Ok((mount_col, user.root_dir.as_str()))
     }
 }
 
@@ -341,7 +362,7 @@ pub async fn put_chunk(
     if user.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
     }
-    let row = sqlx::query("SELECT user_id, mount, total_chunks, chunk_size FROM upload_sessions WHERE id=?1")
+    let row = sqlx::query("SELECT user_id, mount, total_size, total_chunks, chunk_size, expires_at FROM upload_sessions WHERE id=?1")
         .bind(&upload_id)
         .fetch_optional(&core.db)
         .await?
@@ -350,6 +371,11 @@ pub async fn put_chunk(
     if !user.is_admin() && owner_id != user.user_id {
         return Err(AppError::Forbidden("无权操作他人的上传会话".into()));
     }
+    let expires_at: i64 = row.get("expires_at");
+    if chrono::Utc::now().timestamp() > expires_at {
+        return Err(AppError::NotFound("上传会话已过期，请重新上传".into()));
+    }
+    let total_size: i64 = row.get("total_size");
     let total: i64 = row.get("total_chunks");
     let chunk_size: i64 = row.get("chunk_size");
     if uuid::Uuid::parse_str(&upload_id).is_err() {
@@ -358,12 +384,21 @@ pub async fn put_chunk(
     if idx < 0 || idx >= total {
         return Err(AppError::BadRequest("Chunk out of range".into()));
     }
-    if body.len() as i64 > chunk_size {
-        return Err(AppError::BadRequest("Chunk payload exceeds declared chunk_size".into()));
+    let expected_len = if idx == total - 1 {
+        total_size.saturating_sub(idx.saturating_mul(chunk_size))
+    } else {
+        chunk_size
+    };
+    if body.len() as i64 != expected_len {
+        return Err(AppError::BadRequest(format!(
+            "Chunk payload length mismatch (got {}, expected {})",
+            body.len(),
+            expected_len
+        )));
     }
 
     let mount_col: String = row.get("mount");
-    let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user);
+    let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user)?;
     let (mount, _, _) = core.mounts.resolve_for_user(eff_mount, "", eff_root, user.readonly, user.can_access_hidden())?;
     if mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
@@ -374,7 +409,14 @@ pub async fn put_chunk(
     let offset = (idx as u64).saturating_mul(chunk_size as u64);
     tokio::task::spawn_blocking(move || write_chunk_and_mark(&part_dir, idx, offset, &body))
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))??;
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AppError::NotFound("上传会话已被取消".into())
+            } else {
+                AppError::from(e)
+            }
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true, "chunk": idx })))
 }
@@ -387,7 +429,7 @@ pub async fn complete_upload(
     if uuid::Uuid::parse_str(&upload_id).is_err() {
         return Err(AppError::BadRequest("Invalid upload session ID".into()));
     }
-    let row = sqlx::query("SELECT user_id, mount, rel_path, total_size, total_chunks FROM upload_sessions WHERE id=?1")
+    let row = sqlx::query("SELECT user_id, mount, rel_path, total_size, total_chunks, expires_at FROM upload_sessions WHERE id=?1")
         .bind(&upload_id)
         .fetch_optional(&core.db)
         .await?
@@ -396,12 +438,16 @@ pub async fn complete_upload(
     if !user.is_admin() && owner_id != user.user_id {
         return Err(AppError::Forbidden("无权提交他人的上传会话".into()));
     }
+    let expires_at: i64 = row.get("expires_at");
+    if chrono::Utc::now().timestamp() > expires_at {
+        return Err(AppError::NotFound("上传会话已过期，请重新上传".into()));
+    }
     let mount_col: String = row.get("mount");
     let rel_path: String = row.get("rel_path");
     let total_size: i64 = row.get("total_size");
     let total: i64 = row.get("total_chunks");
 
-    let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user);
+    let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user)?;
     let (mount, dst_full, _) = core.mounts.resolve_for_user(eff_mount, &rel_path, eff_root, user.readonly, user.can_access_hidden())?;
     if mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
@@ -427,6 +473,10 @@ pub async fn complete_upload(
                 return Err(AppError::BadRequest("Upload data missing".into()));
             }
             if total_size >= 0 {
+                let actual_len = std::fs::metadata(&data_bin)?.len();
+                if actual_len < total_size as u64 {
+                    return Err(AppError::BadRequest("Upload data truncated or incomplete".into()));
+                }
                 let f = std::fs::OpenOptions::new().write(true).open(&data_bin)?;
                 f.set_len(total_size as u64)?;
             }
@@ -470,7 +520,7 @@ pub async fn abort_upload(
             return Err(AppError::Forbidden("无权取消他人的上传会话".into()));
         }
         let mount_col: String = row.get("mount");
-        let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user);
+        let (eff_mount, eff_root) = resolve_session_mount(&mount_col, &user)?;
         if let Ok((mount, _, _)) = core.mounts.resolve_for_user(eff_mount, "", eff_root, true, false) {
             let part_dir = mount.path.join(".korafs_uploads").join(&upload_id);
             let _ = tokio::fs::remove_dir_all(&part_dir).await;

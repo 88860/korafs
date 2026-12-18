@@ -24,7 +24,7 @@ fn dir_count_cache() -> &'static DirSummaryCache {
 }
 
 /// 使指定路径及其所有上级目录的项数/大小缓存失效（防止深层子目录增删改导致上层目录大小陈旧）
-pub(crate) fn invalidate_dir_cache_for(path: &Path) {
+pub fn invalidate_dir_cache_for(path: &Path) {
     let cache = dir_count_cache();
     let mut cur = Some(path);
     while let Some(p) = cur {
@@ -228,6 +228,10 @@ pub async fn rename(user: AuthUser, State(core): State<CoreState>, Json(req): Js
     if from_rel.is_empty() || to_rel.is_empty() {
         return Err(AppError::Forbidden("禁止重命名根目录".into()));
     }
+    let logical_from = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone()).join(&from_rel);
+    if tokio::fs::symlink_metadata(&logical_from).await.map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return Err(AppError::Forbidden("禁止重命名软链接".into()));
+    }
     tokio::fs::rename(&from, &to).await?;
     crate::stream::purge_shares_for_path(&core.db, &req.mount, &from_rel, &user.root_dir).await;
     crate::stream::purge_shares_for_path(&core.db, &req.mount, &to_rel, &user.root_dir).await;
@@ -263,6 +267,10 @@ pub async fn toggle_hidden(
         let (_, from, from_rel) = core.mounts.resolve_for_user(&req.mount, raw_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
         if from_rel.is_empty() {
             return Err(AppError::Forbidden("禁止隐藏根目录".into()));
+        }
+        let logical_from = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone()).join(&from_rel);
+        if tokio::fs::symlink_metadata(&logical_from).await.map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return Err(AppError::Forbidden("禁止修改软链接的隐藏属性".into()));
         }
         if !from.exists() {
             skipped += 1;
@@ -363,8 +371,14 @@ pub async fn save_text(user: AuthUser, State(core): State<CoreState>, Json(req):
         }
     }
     let tmp = full.with_file_name(format!(".korafs_tmp_txt_{}", uuid::Uuid::new_v4().simple()));
-    tokio::fs::write(&tmp, req.content.as_bytes()).await?;
-    tokio::fs::rename(&tmp, &full).await?;
+    if let Err(e) = tokio::fs::write(&tmp, req.content.as_bytes()).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &full).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
     invalidate_dir_cache_for(&full);
     core.emit_fs_change(&full);
     crate::stream::purge_shares_for_path(&core.db, &req.mount, &clean_rel, &user.root_dir).await;

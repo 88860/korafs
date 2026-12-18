@@ -39,6 +39,9 @@
     onClose: () => void;
   } = $props();
 
+  const isReadonly = $derived(Boolean(appStore.user?.readonly) && appStore.user?.role !== 'admin');
+  let activeMediaKey = '';
+
   let playerRoot: HTMLDivElement;
   let videoEl = $state<HTMLVideoElement | undefined>(undefined);
   let progressBarEl = $state<HTMLDivElement | null>(null);
@@ -328,6 +331,9 @@
     nvenc: 'NVIDIA NVENC',
     vaapi: 'Intel / AMD VAAPI',
     qsv: 'Intel Quick Sync',
+    amf: 'AMD AMF',
+    rkmpp: 'Rockchip MPP',
+    v4l2m2m: 'V4L2 M2M',
     videotoolbox: 'Apple VideoToolbox',
     cpu: 'CPU (x264)',
     remux: 'Remux',
@@ -523,10 +529,77 @@
     );
   }
 
+  function assTimeToVtt(t: string): string {
+    const m = t.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})$/);
+    if (!m) return '00:00:00.000';
+    const h = m[1].padStart(2, '0');
+    const min = m[2].padStart(2, '0');
+    const sec = m[3].padStart(2, '0');
+    const frac = m[4].length === 1 ? `${m[4]}00` : m[4].length === 2 ? `${m[4]}0` : m[4].slice(0, 3);
+    return `${h}:${min}:${sec}.${frac}`;
+  }
+
+  function assToVtt(clean: string): string {
+    const lines = clean.split('\n');
+    let inEvents = false;
+    let startIdx = 1;
+    let endIdx = 2;
+    let textIdx = 9;
+    const cues: string[] = [];
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith('[') && line.endsWith(']')) {
+        inEvents = line.toLowerCase() === '[events]';
+        continue;
+      }
+      if (inEvents && /^Format\s*:/i.test(line)) {
+        const fields = line
+          .slice(line.indexOf(':') + 1)
+          .split(',')
+          .map((s) => s.trim().toLowerCase());
+        const si = fields.indexOf('start');
+        const ei = fields.indexOf('end');
+        const ti = fields.indexOf('text');
+        if (si >= 0) startIdx = si;
+        if (ei >= 0) endIdx = ei;
+        if (ti >= 0) textIdx = ti;
+        continue;
+      }
+      if (!/^Dialogue\s*:/i.test(line)) continue;
+      const body = line.slice(line.indexOf(':') + 1);
+      const parts: string[] = [];
+      let pos = 0;
+      for (let i = 0; i < textIdx; i++) {
+        const comma = body.indexOf(',', pos);
+        if (comma === -1) break;
+        parts.push(body.slice(pos, comma).trim());
+        pos = comma + 1;
+      }
+      parts.push(body.slice(pos));
+      const startRaw = parts[startIdx];
+      const endRaw = parts[endIdx];
+      const textRaw = parts[textIdx] || '';
+      if (!startRaw || !endRaw) continue;
+      const text = textRaw
+        .replace(/\{[^}]*\}/g, '')
+        .replace(/\\[Nn]/g, '\n')
+        .replace(/\\h/g, ' ')
+        .trim();
+      if (!text) continue;
+      cues.push(`${assTimeToVtt(startRaw)} --> ${assTimeToVtt(endRaw)}\n${text}`);
+    }
+    return `WEBVTT\n\n${cues.join('\n\n')}`;
+  }
+
   function srtToVtt(raw: string): string {
-    const clean = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+    const clean = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     if (clean.trimStart().startsWith('WEBVTT')) return clean;
-    const body = clean.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+    if (/^\[Script Info\]/im.test(clean) || /^Dialogue\s*:/im.test(clean)) {
+      return assToVtt(clean);
+    }
+    const body = clean.replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
     return `WEBVTT\n\n${body}`;
   }
 
@@ -809,8 +882,8 @@
           video_path: p,
           lang: item.lang,
           format: item.format,
-          save_beside_video: saveBesideVideo && Boolean(m && p),
-          shift: subOffsetSec,
+          save_beside_video: !isReadonly && saveBesideVideo && Boolean(m && p),
+          shift: 0,
         }),
       });
       subEnabled = true;
@@ -995,6 +1068,19 @@
   // 主播放初始化流程（保留 Fast DirectPlay + 自动探测降级 + HLS 完整能力）
   async function initPlayback(startSec = 0) {
     if (isDestroyed) return;
+    const nextMediaKey = `${mount}\0${path}`;
+    if (nextMediaKey !== activeMediaKey) {
+      activeMediaKey = nextMediaKey;
+      directPlayUnsupported = false;
+      skipFastDirectPlay = false;
+      fallbackDisableHevc = false;
+      fallbackDisableMkv = false;
+      forceTranscode = false;
+      selectedAudio = null;
+      activeSubSource = { kind: 'none' };
+      subEnabled = false;
+      probedContainer = '';
+    }
     abortPendingThumbs();
     const myGen = ++playGeneration;
     loadError = '';
@@ -1477,6 +1563,14 @@
     revealControls(true);
   }
 
+  function onBarPointerCancel(e: PointerEvent) {
+    if (!isDraggingBar) return;
+    isDraggingBar = false;
+    isHoveringBar = false;
+    try { progressBarEl?.releasePointerCapture?.(e.pointerId); } catch {}
+    revealControls(true);
+  }
+
   // 移动端纯触屏长按 2x 倍速 + 横向滑动快进 + 双击
   function clearTouchBoostTimer() {
     if (touchBoostTimer) {
@@ -1712,6 +1806,8 @@
   function onCaptureKeyDown(e: KeyboardEvent) {
     if (isEditableTarget(e.target)) return;
     if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
       if (openMenu !== 'none') {
         if (subMenu !== 'root') subMenu = 'root';
         else closeMenus();
@@ -1885,6 +1981,13 @@
     window.addEventListener('resize', syncVideoGeometry);
 
     void initPlayback(0);
+  });
+
+  $effect(() => {
+    const key = `${mount}\0${path}`;
+    if (activeMediaKey && key !== activeMediaKey) {
+      void initPlayback(0);
+    }
   });
 
   onDestroy(() => {
@@ -2419,8 +2522,8 @@
                   <option value={opt.value} class="bg-[#18181d] text-white">{opt.label}</option>
                 {/each}
               </select>
-              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-white/75">
-                <input type="checkbox" bind:checked={saveBesideVideo} class="h-3.5 w-3.5 accent-[#E50914]" />
+              <label class="flex items-center gap-1.5 text-xs text-white/75 {isReadonly ? 'cursor-not-allowed opacity-40' : 'cursor-pointer'}">
+                <input type="checkbox" bind:checked={saveBesideVideo} disabled={isReadonly} class="h-3.5 w-3.5 accent-[#E50914]" />
                 <span class="leading-none">{appStore.t('player.saveBesideVideo')}</span>
               </label>
             </div>
@@ -2489,6 +2592,7 @@
           onpointermove={onBarPointerMove}
           onpointerdown={onBarPointerDown}
           onpointerup={onBarPointerUp}
+          onpointercancel={onBarPointerCancel}
           class="cinema-bar-hit group relative flex flex-1 cursor-pointer items-center touch-none"
         >
           <!-- 进度条上方画面缩略图 + 时间预览浮窗（支持鼠标悬停、拖拽及 PC 键盘左右键快进） -->

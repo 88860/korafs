@@ -283,9 +283,30 @@ pub fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
 }
 
 pub async fn detect_binary_version(bin: &str) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true);
+    // qBittorrent 执行 --version 时也会初始化默认配置与 FileLogger，必须显式绑定已禁用 FileLogger 的托管 profile 目录（SEC-07）
+    let bin_low = std::path::Path::new(bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if bin_low.contains("qbittorrent") {
+        let prof_dir = state_root().join("qb");
+        let conf_dir = prof_dir.join("qBittorrent").join("config");
+        let conf_file = conf_dir.join("qBittorrent.conf");
+        if !conf_file.exists() {
+            let _ = std::fs::create_dir_all(&conf_dir);
+            let _ = std::fs::write(
+                &conf_file,
+                "[Meta]\nMigrationVersion=8\n\n[LegalNotice]\nAccepted=true\n\n[Application]\nFileLogger\\Enabled=false\nFileLogger\\Backup=false\n",
+            );
+        }
+        cmd.arg(format!("--profile={}", prof_dir.display()));
+    }
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        Command::new(bin).arg("--version").output(),
+        cmd.arg("--version").output(),
     )
     .await
     .ok()?

@@ -368,15 +368,20 @@ fn remove_subtree_watches(
 }
 
 #[cfg(target_os = "linux")]
-fn send_nonblocking(tx: &mpsc::Sender<FsChangeEvent>, ev: FsChangeEvent, overflow_notified: &mut bool) {
-    match tx.try_send(ev) {
-        Ok(()) => {
-            *overflow_notified = false;
+fn send_nonblocking(tx: &mpsc::Sender<FsChangeEvent>, ev: FsChangeEvent, overflow_pending: &mut bool) {
+    if *overflow_pending {
+        match tx.try_send(FsChangeEvent::QueueOverflow) {
+            Ok(()) => *overflow_pending = false,
+            Err(mpsc::error::TrySendError::Full(_)) => return,
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
         }
+    }
+    match tx.try_send(ev) {
+        Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
-            if !*overflow_notified {
-                *overflow_notified = true;
-                let _ = tx.try_send(FsChangeEvent::QueueOverflow);
+            *overflow_pending = true;
+            if tx.try_send(FsChangeEvent::QueueOverflow).is_ok() {
+                *overflow_pending = false;
             }
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {}

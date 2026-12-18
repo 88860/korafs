@@ -94,9 +94,10 @@ pub async fn list_tasks(
     out.append(&mut tr_list);
     out.append(&mut xl_list);
     if let Some(root) = user_effective_root(&core, &user) {
+        let allow_hidden = user.can_access_hidden();
         out.retain(|t| {
             !t.save_path.trim().is_empty()
-                && path_within_root(std::path::Path::new(&t.save_path), &root)
+                && super::access::path_accessible_for_user(std::path::Path::new(&t.save_path), &root, allow_hidden)
         });
         for t in &mut out {
             t.save_path = strip_root_display(std::path::Path::new(&t.save_path), &root);
@@ -138,6 +139,10 @@ pub async fn add_task(
         .unwrap_or_default();
     if let Some(ref sp) = save_path {
         if !crate::provision::is_dir_writable(std::path::Path::new(sp)) {
+            // 非管理员/隔离目录用户严禁静默回退到全局主目录，直接拒绝防止跨目录逃逸
+            if user_effective_root(&core, &user).is_some() {
+                return Err(AppError::Forbidden("当前账号授权的下载目录不可写，请联系管理员检查权限".into()));
+            }
             save_path = Some(crate::provision::resolve_writable_save_path("", &root_fallback));
         }
     } else {
@@ -254,19 +259,30 @@ pub async fn batch_add_tasks(
                 _ => Ok((0, group.len())),
             };
             match res {
-                Ok((a, f)) => { tot_ok += a; tot_fail += f; }
+                Ok((a, f)) => {
+                    for u in &group {
+                        hub.record_submission(eng, extract_infohash(u).as_deref(), None);
+                    }
+                    tot_ok += a;
+                    tot_fail += f;
+                }
                 Err(_) => tot_fail += group.len(),
             }
         }
         (tot_ok, tot_fail)
     } else {
-        match req.engine.as_str() {
+        let eng = req.engine.as_str();
+        let out = match eng {
             "qb" => hub.qb()?.add_batch(&normalized, save_path.as_deref()).await?,
             "aria2" => hub.aria2()?.add_batch(&normalized, save_path.as_deref()).await?,
             "transmission" => hub.transmission()?.add_batch(&normalized, save_path.as_deref()).await?,
             "xunlei" => hub.xunlei()?.add_batch(&normalized, save_path.as_deref()).await?,
             _ => return Err(AppError::BadRequest("不支持的下载引擎".into())),
+        };
+        for u in &normalized {
+            hub.record_submission(eng, extract_infohash(u).as_deref(), None);
         }
+        out
     };
     Ok(Json(serde_json::json!({ "ok": true, "added": added, "failed": failed })))
 }
@@ -700,6 +716,9 @@ pub async fn commit_download(
         .unwrap_or_default();
     if let Some(ref sp) = save_path {
         if !crate::provision::is_dir_writable(std::path::Path::new(sp)) {
+            if user_effective_root(&core, &user).is_some() {
+                return Err(AppError::Forbidden("当前账号授权的下载目录不可写，请联系管理员检查权限".into()));
+            }
             save_path = Some(crate::provision::resolve_writable_save_path("", &root_fallback));
         }
     } else {

@@ -62,19 +62,21 @@ pub async fn get_editor_config(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let doc_key = format!("{:x}", doc_key_hash(&q.mount, &clean_rel, mtime, meta.len()));
+    let doc_key = format!("{:x}", doc_key_hash(&mount.name, &clean_rel, mtime, meta.len()));
     let exp = chrono::Utc::now().timestamp() + 3600;
-    let raw_token = format!("office:{}:{}:{}", user.user_id, q.mount, clean_rel);
-    let sig = sign_share(&raw_token, exp, &core.config.auth.share_hmac_secret);
+    let raw_token = format!("office-raw:{}:{}:{}", user.user_id, mount.name, clean_rel);
+    let cb_token = format!("office-cb:{}:{}:{}", user.user_id, mount.name, clean_rel);
+    let raw_sig = sign_share(&raw_token, exp, &core.config.auth.share_hmac_secret);
+    let cb_sig = sign_share(&cb_token, exp, &core.config.auth.share_hmac_secret);
     let base = resolve_dynamic_base_url(&headers, &core.config.server.listen);
     let enc_path = utf8_percent_encode(&clean_rel, NON_ALPHANUMERIC).to_string();
     let file_url = format!(
         "{}/api/v1/office/raw?uid={}&mount={}&path={}&exp={}&sign={}",
-        base, user.user_id, q.mount, enc_path, exp, sig
+        base, user.user_id, mount.name, enc_path, exp, raw_sig
     );
     let callback_url = format!(
         "{}/api/v1/office/callback?uid={}&mount={}&path={}&exp={}&sign={}",
-        base, user.user_id, q.mount, enc_path, exp, sig
+        base, user.user_id, mount.name, enc_path, exp, cb_sig
     );
 
     let can_edit = !mount.readonly && !user.readonly;
@@ -129,6 +131,8 @@ pub struct OfficeSignedQuery {
 pub struct OnlyOfficeCallback {
     pub status: i32,
     pub url: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 pub async fn serve_office_raw(
@@ -137,7 +141,7 @@ pub async fn serve_office_raw(
     State(core): State<CoreState>,
     Query(q): Query<OfficeSignedQuery>,
 ) -> Result<Response, AppError> {
-    let raw_token = format!("office:{}:{}:{}", q.uid, q.mount, q.path);
+    let raw_token = format!("office-raw:{}:{}:{}", q.uid, q.mount, q.path);
     if q.uid <= 0 || q.mount.is_empty() || q.sign.is_empty() || !verify_share(&raw_token, q.exp, &q.sign, &core.config.auth.share_hmac_secret) {
         return Err(AppError::Unauthorized("Unauthorized".into()));
     }
@@ -161,6 +165,7 @@ fn is_allowed_office_callback_url(callback_url: &str, configured_server_url: &st
 }
 
 pub async fn office_callback(
+    headers: HeaderMap,
     State(core): State<CoreState>,
     Query(q): Query<OfficeSignedQuery>,
     Json(payload): Json<OnlyOfficeCallback>,
@@ -168,9 +173,26 @@ pub async fn office_callback(
     if !core.config.office.enabled {
         return Err(AppError::Forbidden("OnlyOffice 未启用".into()));
     }
-    let raw_token = format!("office:{}:{}:{}", q.uid, q.mount, q.path);
-    if q.uid <= 0 || q.mount.is_empty() || q.sign.is_empty() || !verify_share(&raw_token, q.exp, &q.sign, &core.config.auth.share_hmac_secret) {
+    let cb_token = format!("office-cb:{}:{}:{}", q.uid, q.mount, q.path);
+    if q.uid <= 0 || q.mount.is_empty() || q.sign.is_empty() || !verify_share(&cb_token, q.exp, &q.sign, &core.config.auth.share_hmac_secret) {
         return Err(AppError::Unauthorized("Unauthorized".into()));
+    }
+    if !core.config.office.jwt_secret.trim().is_empty() {
+        let jwt_raw = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim)
+            .or_else(|| payload.token.as_deref().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Unauthorized("缺少 OnlyOffice JWT 签名".into()))?;
+        let validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+        jsonwebtoken::decode::<serde_json::Value>(
+            jwt_raw,
+            &jsonwebtoken::DecodingKey::from_secret(core.config.office.jwt_secret.as_bytes()),
+            &validation,
+        )
+        .map_err(|_| AppError::Unauthorized("OnlyOffice JWT 校验失败".into()))?;
     }
     if matches!(payload.status, 2 | 6)
         && let Some(url) = payload.url
@@ -192,7 +214,8 @@ pub async fn office_callback(
                 .build()
                 .unwrap_or_default()
         });
-        let resp = client
+        const MAX_OFFICE_BYTES: usize = 128 * 1024 * 1024;
+        let mut resp = client
             .get(&url)
             .send()
             .await
@@ -200,13 +223,27 @@ pub async fn office_callback(
         if resp.status().is_redirection() {
             return Err(AppError::Forbidden("回调下载地址不允许重定向".into()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let tmp = full.with_extension("korafs_office_tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, &full).await?;
+        if resp.content_length().is_some_and(|n| n > MAX_OFFICE_BYTES as u64) {
+            return Err(AppError::BadRequest("文档体积超过 128MB 回调限制".into()));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| AppError::Internal(e.to_string()))? {
+            if buf.len().saturating_add(chunk.len()) > MAX_OFFICE_BYTES {
+                return Err(AppError::BadRequest("文档体积超过 128MB 回调限制".into()));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let tmp = full.with_file_name(format!(".korafs_tmp_office_{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = tokio::fs::write(&tmp, &buf).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &full).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        core.emit_fs_change(&full);
+        korafs_core::db::purge_thumbs_for_path(&core.db, &core.config.media.thumbs_dir, &full).await;
     }
     Ok(Json(json!({ "error": 0 })))
 }

@@ -1162,6 +1162,7 @@
   }
 
   async function cancelInspected() {
+    if (committing) return;
     const data = inspectData;
     inspectData = null;
     editingTitle = false;
@@ -1400,7 +1401,7 @@
     if (saveDirPicker) { saveDirPicker = null; return true; }
     if (streamingVideo) { streamingVideo = null; return true; }
     if (openedArchive) { openedArchive = null; return true; }
-    if (inspectData) { cancelInspected(); return true; }
+    if (inspectData) { if (!committing) cancelInspected(); return true; }
     if (showAddModal) { showAddModal = false; return true; }
     if (filesSheet) { closeFilesSheet(); return true; }
     if (deleteConfirm && !deleteConfirm.busy) { deleteConfirm = null; return true; }
@@ -1415,6 +1416,10 @@
     }
   });
 
+  $effect(() => {
+    appStore.mediaPlaying = Boolean(streamingVideo);
+  });
+
   let panelDestroyed = false;
 
   function onVisChange() {
@@ -1423,6 +1428,7 @@
 
   onDestroy(() => {
     panelDestroyed = true;
+    appStore.mediaPlaying = false;
     if (appStore.backHandler === dlBackHandler) appStore.backHandler = null;
     document.removeEventListener('visibilitychange', onVisChange);
     clearTimeout(timer);
@@ -1854,7 +1860,7 @@
       e.preventDefault();
       if (e.dataTransfer?.files?.length) void addTorrentFileList(e.dataTransfer.files);
     }}
-    class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+    class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4"
   >
     <div
       class="glass-float k-anim-sheet flex max-h-[88vh] w-full max-w-lg flex-col gap-3.5 overflow-y-auto rounded-t-3xl p-4 shadow-lg sm:rounded-xl sm:p-5"
@@ -2081,7 +2087,7 @@
 
 <!-- 解析选集与改名弹窗（迅雷风格 + 统一主界面质感与动画） -->
 {#if inspectData}
-  <div use:backdropClose={cancelInspected} class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-sm sm:items-center sm:p-4">
+  <div use:backdropClose={cancelInspected} class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/65 sm:items-center sm:p-4">
     <div
       class="glass-float k-anim-sheet flex max-h-[88vh] w-full max-w-2xl flex-col gap-3 rounded-t-3xl p-4 shadow-lg sm:rounded-xl sm:p-5"
     >
@@ -2140,8 +2146,9 @@
           </div>
         <button
           type="button"
+          disabled={committing}
           onclick={cancelInspected}
-          class="k-tap flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/6 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15"
+          class="k-tap flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/6 hover:bg-black/10 disabled:opacity-40 dark:bg-white/10 dark:hover:bg-white/15"
           title={appStore.t('common.close')}
           aria-label={appStore.t('common.close')}
         >
@@ -2269,7 +2276,8 @@
       <div class="flex gap-2 pt-1 text-xs">
         <button
           onclick={cancelInspected}
-          class="k-pill k-tap h-10 rounded-full bg-black/6 px-5 font-medium hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15"
+          disabled={committing}
+          class="k-pill k-tap h-10 rounded-full bg-black/6 px-5 font-medium hover:bg-black/10 disabled:opacity-40 dark:bg-white/10 dark:hover:bg-white/15"
         >{appStore.t('common.cancel')}</button>
         <button
           onclick={commitInspected}
@@ -2284,7 +2292,7 @@
 <!-- 文件列表 / 选集弹窗（下载完成后点击任意文件直接打开，与文件管理器一致） -->
 {#if filesSheet}
   {@const parentDone = isFinished(filesSheet.task)}
-  <div use:backdropClose={closeFilesSheet} class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4">
+  <div use:backdropClose={closeFilesSheet} class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-4">
     <div
       class="glass-float k-anim-sheet flex max-h-[82vh] w-full max-w-2xl flex-col gap-3 rounded-t-3xl p-4 shadow-lg sm:rounded-xl sm:p-5"
     >
@@ -2374,7 +2382,7 @@
 
 <!-- 删除确认弹窗（支持单条、多选与一键全部删除） -->
 {#if deleteConfirm}
-  <div use:portal use:backdropClose={() => { if (!deleteConfirm?.busy) deleteConfirm = null; }} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+  <div use:portal use:backdropClose={() => { if (!deleteConfirm?.busy) deleteConfirm = null; }} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
     <div
       class="glass-float k-anim-sheet w-full max-w-sm space-y-3.5 rounded-xl p-5 text-xs shadow-lg"
     >
@@ -2441,7 +2449,7 @@
   <div
     use:portal
     use:backdropClose={() => (saveDirPicker = null)}
-    class="k-anim-backdrop fixed inset-0 z-[70] flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
+    class="k-anim-backdrop fixed inset-0 z-[70] flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
   >
     <div class="glass-float k-anim-sheet flex max-h-[82vh] w-full max-w-lg flex-col gap-3 rounded-t-3xl p-4 text-xs shadow-lg sm:rounded-xl sm:p-5">
       <div class="flex items-center justify-between gap-2">

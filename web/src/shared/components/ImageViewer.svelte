@@ -27,6 +27,7 @@
   // 图片加载状态（按 URL 记录，切图后复用 DOM 零闪烁，未加载显示加载指示器）
   let loadedUrls = $state<Record<string, boolean>>({});
   let errorUrls = $state<Record<string, boolean>>({});
+  let retryVersions = $state<Record<string, number>>({});
 
   // 交互手势状态（PC 鼠标拖拽/缩放 + 移动端单指滑动/双指捏合/双击）
   let mouseMode: 'none' | 'pan' | 'swipe' = 'none';
@@ -128,6 +129,25 @@
 
   function markError(url: string) {
     errorUrls = { ...errorUrls, [url]: true };
+  }
+
+  function retrySlide(url: string) {
+    if (errorUrls[url]) {
+      const nextErr = { ...errorUrls };
+      delete nextErr[url];
+      errorUrls = nextErr;
+    }
+    if (loadedUrls[url]) {
+      const nextLoaded = { ...loadedUrls };
+      delete nextLoaded[url];
+      loadedUrls = nextLoaded;
+    }
+    retryVersions = { ...retryVersions, [url]: (retryVersions[url] || 0) + 1 };
+  }
+
+  function slideImgSrc(url: string): string {
+    const rev = retryVersions[url] || 0;
+    return rev > 0 ? `${url}&_r=${rev}` : url;
   }
 
   function checkImgComplete(node: HTMLImageElement, url: string) {
@@ -543,6 +563,8 @@
       pendingTrackX = 0;
       resetImgTransform();
       lastTap = { at: 0, x: 0, y: 0 };
+      errorUrls = {};
+      retryVersions = {};
     }
   });
 
@@ -628,7 +650,7 @@
       <div
         bind:this={trackEl}
         ontransitionend={onTrackTransitionEnd}
-        class="relative h-full w-full will-change-transform"
+        class="relative h-full w-full"
         style="transform: translate3d(0px, 0, 0);"
       >
         {#each visibleSlides as slide (slide.url)}
@@ -640,17 +662,32 @@
             {#if !loadedUrls[slide.url] && !errorUrls[slide.url]}
               <ActivitySpinner class="pointer-events-none absolute h-7 w-7 text-white/92" />
             {/if}
-            <img
-              use:checkImgComplete={slide.url}
-              src={slide.url}
-              alt={slide.item.name}
-              decoding="async"
-              draggable="false"
-              onload={() => markLoaded(slide.url)}
-              onerror={() => markError(slide.url)}
-              class="max-h-full max-w-full rounded-xl object-contain select-none {isCur ? 'will-change-transform' : ''} {isCur && zoomAnimating ? 'transition-[transform,opacity] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)]' : 'transition-opacity duration-150'} {loadedUrls[slide.url] ? 'opacity-100' : 'opacity-0'} {isCur ? (imgScale > 1 || gallery.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in') : ''}"
-              style={isCur ? `transform: translate3d(${imgTx}px, ${imgTy}px, 0) scale(${imgScale});` : undefined}
-            />
+            {#if errorUrls[slide.url]}
+              <div
+                class="z-10 flex flex-col items-center gap-3 rounded-2xl bg-white/10 px-6 py-5 text-center text-white"
+                onpointerdown={(e) => e.stopPropagation()}
+                ontouchstart={(e) => e.stopPropagation()}
+              >
+                <span class="text-sm font-medium opacity-90">{appStore.t('image.loadFailed')}</span>
+                <button
+                  type="button"
+                  onclick={(e) => { e.stopPropagation(); retrySlide(slide.url); }}
+                  class="k-pill k-tap h-8 rounded-full bg-white/20 px-4 text-xs font-medium text-white hover:bg-white/30"
+                >{appStore.t('common.retry')}</button>
+              </div>
+            {:else}
+              <img
+                use:checkImgComplete={slide.url}
+                src={slideImgSrc(slide.url)}
+                alt={slide.item.name}
+                decoding="async"
+                draggable="false"
+                onload={() => markLoaded(slide.url)}
+                onerror={() => markError(slide.url)}
+                class="max-h-full max-w-full rounded-xl object-contain select-none {isCur && zoomAnimating ? 'transition-[transform,opacity] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)]' : 'transition-opacity duration-150'} {loadedUrls[slide.url] ? 'opacity-100' : 'opacity-0'} {isCur ? (imgScale > 1 || gallery.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in') : ''}"
+                style={isCur ? `transform: translate3d(${imgTx}px, ${imgTy}px, 0) scale(${imgScale});` : undefined}
+              />
+            {/if}
           </div>
         {/each}
       </div>

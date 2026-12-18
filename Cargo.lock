@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "korafs-auth"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "korafs-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "dashmap",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "korafs-downloader"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "korafs-fs"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1402,12 +1402,13 @@ dependencies = [
 
 [[package]]
 name = "korafs-media"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "chrono",
  "dashmap",
  "encoding_rs",
+ "flate2",
  "hex",
  "korafs-auth",
  "korafs-core",
@@ -1426,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "korafs-office"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "chrono",
@@ -1439,11 +1440,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "korafs-server"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "chrono",
@@ -1465,7 +1467,6 @@ dependencies = [
  "reqwest",
  "rust-embed",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1477,6 +1478,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "x509-parser",
 ]
 
@@ -2237,15 +2239,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]

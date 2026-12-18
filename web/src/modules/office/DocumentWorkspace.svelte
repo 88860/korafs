@@ -66,6 +66,8 @@
   // OnlyOffice 可选模式
   let useOnlyOffice = $state(false);
   let ooInstance: any = null;
+  let ooInitTimer: ReturnType<typeof setTimeout> | null = null;
+  let isDestroyed = false;
 
   // Text / Markdown 状态
   let textContent = $state('');
@@ -139,12 +141,19 @@
         s.onerror = () => reject(new Error('OnlyOffice script load failed'));
         document.head.appendChild(s);
       });
+      if (ooInitTimer) {
+        clearTimeout(ooInitTimer);
+        ooInitTimer = null;
+      }
       if (ooInstance?.destroyEditor) {
         try {
           ooInstance.destroyEditor();
         } catch {}
+        ooInstance = null;
       }
-      setTimeout(() => {
+      ooInitTimer = setTimeout(() => {
+        ooInitTimer = null;
+        if (isDestroyed) return;
         const el = document.getElementById('korafs-oo-host');
         if (el && (window as any).DocsAPI?.DocEditor) {
           ooInstance = new (window as any).DocsAPI.DocEditor('korafs-oo-host', {
@@ -161,6 +170,17 @@
       useOnlyOffice = false;
       return false;
     }
+  }
+
+  function getDocxBodyParagraphs(bodyNode: Element): Element[] {
+    return Array.from(bodyNode.getElementsByTagNameNS('*', 'p')).filter((p) => {
+      let parent: Node | null = p.parentNode;
+      while (parent && parent !== bodyNode) {
+        if ((parent as Element).localName === 'tc' || parent.nodeName === 'w:tc') return false;
+        parent = parent.parentNode;
+      }
+      return true;
+    });
   }
 
   async function fetchRawBytes(): Promise<ArrayBuffer> {
@@ -246,21 +266,20 @@
 
       const parser = new DOMParser();
       const xmlDoc = parser.parseFromString(docxXmlString, 'application/xml');
-      const bodyNode = xmlDoc.getElementsByTagName('w:body')[0] || xmlDoc.documentElement;
+      const bodyNode = xmlDoc.getElementsByTagNameNS('*', 'body')[0] || xmlDoc.documentElement;
 
-      const pNodes = Array.from(bodyNode.getElementsByTagName('w:p'));
+      const pNodes = getDocxBodyParagraphs(bodyNode);
       const blocks: DocxBlock[] = [];
       pNodes.forEach((p, idx) => {
-        // 跳过表格内部的段落，表格单独渲染
-        let parent = p.parentNode;
-        while (parent) {
-          if (parent.nodeName === 'w:tc') return;
-          parent = parent.parentNode;
-        }
-        const tNodes = Array.from(p.getElementsByTagName('w:t'));
+        const tNodes = Array.from(p.getElementsByTagNameNS('*', 't'));
         const txt = tNodes.map((t) => t.textContent || '').join('');
-        const styleEl = p.getElementsByTagName('w:pStyle')[0];
-        const styleVal = (styleEl?.getAttribute('w:val') || '').toLowerCase();
+        const styleEl = p.getElementsByTagNameNS('*', 'pStyle')[0];
+        const styleVal = (
+          styleEl?.getAttribute('w:val') ||
+          styleEl?.getAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'val') ||
+          styleEl?.getAttribute('val') ||
+          ''
+        ).toLowerCase();
         const style: DocxBlock['style'] = styleVal.includes('1') || styleVal.includes('title')
           ? 'h1'
           : styleVal.includes('2')
@@ -272,13 +291,13 @@
       });
       docxBlocks = blocks.length > 0 ? blocks : [{ index: 0, style: 'p', text: '' }];
 
-      const tblNodes = Array.from(bodyNode.getElementsByTagName('w:tbl'));
+      const tblNodes = Array.from(bodyNode.getElementsByTagNameNS('*', 'tbl'));
       docxTables = tblNodes.map((tbl) => {
-        const trs = Array.from(tbl.getElementsByTagName('w:tr'));
+        const trs = Array.from(tbl.getElementsByTagNameNS('*', 'tr'));
         return {
           rows: trs.map((tr) =>
-            Array.from(tr.getElementsByTagName('w:tc')).map((tc) =>
-              Array.from(tc.getElementsByTagName('w:t'))
+            Array.from(tr.getElementsByTagNameNS('*', 'tc')).map((tc) =>
+              Array.from(tc.getElementsByTagNameNS('*', 't'))
                 .map((t) => t.textContent || '')
                 .join('')
             )
@@ -478,7 +497,19 @@
     if (isReadonly) return;
     if (useOnlyOffice) {
       editMode = true;
-      await tryInitOnlyOffice('edit');
+      const ooOk = await tryInitOnlyOffice('edit');
+      if (!ooOk) {
+        loading = true;
+        error = '';
+        try {
+          await loadBuiltInDocument();
+        } catch (e: unknown) {
+          error = appStore.err(e);
+          editMode = false;
+        } finally {
+          loading = false;
+        }
+      }
       return;
     }
     editMode = true;
@@ -511,7 +542,10 @@
     loading = true;
     try {
       if (useOnlyOffice) {
-        await tryInitOnlyOffice('view');
+        const ooOk = await tryInitOnlyOffice('view');
+        if (!ooOk) {
+          await loadBuiltInDocument();
+        }
       } else {
         await loadBuiltInDocument();
       }
@@ -533,14 +567,14 @@
     if (kind === 'word' && docxZip) {
       const parser = new DOMParser();
       const xmlDoc = parser.parseFromString(docxXmlString, 'application/xml');
-      const bodyNode = xmlDoc.getElementsByTagName('w:body')[0] || xmlDoc.documentElement;
-      const pNodes = Array.from(bodyNode.getElementsByTagName('w:p'));
+      const bodyNode = xmlDoc.getElementsByTagNameNS('*', 'body')[0] || xmlDoc.documentElement;
+      const pNodes = getDocxBodyParagraphs(bodyNode);
       const wNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
       for (const blk of docxBlocks) {
         const p = pNodes[blk.index];
         if (!p) continue;
-        const tNodes = Array.from(p.getElementsByTagName('w:t'));
+        const tNodes = Array.from(p.getElementsByTagNameNS('*', 't'));
         if (tNodes.length > 0) {
           tNodes[0].textContent = blk.text;
           tNodes[0].setAttribute('xml:space', 'preserve');
@@ -559,7 +593,7 @@
 
       // 若用户新增了末尾段落，追加到 sectPr 之前
       const extraBlocks = docxBlocks.filter((b) => b.index >= pNodes.length && b.text.trim().length > 0);
-      const sectPr = bodyNode.getElementsByTagName('w:sectPr')[0] || null;
+      const sectPr = bodyNode.getElementsByTagNameNS('*', 'sectPr')[0] || null;
       for (const blk of extraBlocks) {
         const pEl = xmlDoc.createElementNS(wNs, 'w:p');
         const rEl = xmlDoc.createElementNS(wNs, 'w:r');
@@ -584,10 +618,10 @@
         const origXml = pptxXmlMap.get(sl.file);
         if (!origXml) continue;
         const xmlDoc = parser.parseFromString(origXml, 'application/xml');
-        const spNodes = Array.from(xmlDoc.getElementsByTagName('p:sp'));
+        const spNodes = Array.from(xmlDoc.getElementsByTagNameNS('*', 'sp'));
         let textIdx = 0;
         for (const shape of spNodes) {
-          const tNodes = Array.from(shape.getElementsByTagName('a:t'));
+          const tNodes = Array.from(shape.getElementsByTagNameNS('*', 't'));
           const hadText = tNodes.some((t) => (t.textContent || '').trim().length > 0);
           if (!hadText) continue;
           if (textIdx < sl.texts.length) {
@@ -666,12 +700,12 @@
 
         if (res.status === 401 || res.status === 403) {
           const errJson = await res.json().catch(() => ({}));
-          throw new Error(`FATAL:${errJson.error || res.statusText}`);
+          throw new Error(`FATAL:${errJson.message || errJson.error || res.statusText}`);
         }
 
         if (!res.ok) {
           const errJson = await res.json().catch(() => ({}));
-          throw new Error(errJson.error || `HTTP ${res.status}`);
+          throw new Error(errJson.message || errJson.error || `HTTP ${res.status}`);
         }
 
         const verify = (await res.json()) as { ok?: boolean; size?: number; mtime?: number };
@@ -738,6 +772,12 @@
   }
 
   function onWindowKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && discardConfirm) {
+      e.preventDefault();
+      e.stopPropagation();
+      discardConfirm = null;
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && editMode && !useOnlyOffice) {
       e.preventDefault();
       saveWithReconnect();
@@ -758,7 +798,22 @@
     }
   }
 
+  const docBackHandler = () => {
+    if (discardConfirm) {
+      discardConfirm = null;
+      appStore.pushNavLayer('doc-stay');
+      return true;
+    }
+    if (dirty) {
+      discardConfirm = 'close';
+      appStore.pushNavLayer('doc-dirty');
+      return true;
+    }
+    return false;
+  };
+
   onMount(async () => {
+    appStore.backHandler = docBackHandler;
     document.title = `${fileName} - ${appStore.ui.site_title || 'KoraFS'}`;
     loading = true;
     error = '';
@@ -869,6 +924,20 @@
   });
 
   onDestroy(() => {
+    isDestroyed = true;
+    if (appStore.backHandler === docBackHandler) {
+      appStore.backHandler = null;
+    }
+    if (ooInitTimer) {
+      clearTimeout(ooInitTimer);
+      ooInitTimer = null;
+    }
+    if (ooInstance?.destroyEditor) {
+      try {
+        ooInstance.destroyEditor();
+      } catch {}
+      ooInstance = null;
+    }
     pdfRenderGen++;
     if (pdfDoc) {
       try {
@@ -1065,9 +1134,9 @@
           <table class="min-w-full border-collapse text-xs">
             <thead>
               <tr>
-                <th class="sticky top-0 left-0 z-10 w-10 border border-black/10 bg-[var(--surface-card)] px-2 py-1.5 text-center font-medium opacity-60 dark:border-white/12">#</th>
+                <th class="sticky top-0 left-0 z-20 w-10 border border-black/10 bg-[var(--bg-page)] px-2 py-1.5 text-center font-medium text-[var(--text-secondary)] dark:border-white/12">#</th>
                 {#each activeSheet.rows[0] || [] as _, cIdx}
-                  <th class="sticky top-0 border border-black/10 bg-[var(--surface-card)] px-3 py-1.5 text-left font-semibold opacity-75 dark:border-white/12">
+                  <th class="sticky top-0 z-10 border border-black/10 bg-[var(--bg-page)] px-3 py-1.5 text-left font-semibold text-[var(--text-secondary)] dark:border-white/12">
                     {colLabel(cIdx)}
                   </th>
                 {/each}
@@ -1204,7 +1273,7 @@
                 ? 'border-[var(--accent)] bg-[var(--accent-12)]'
                 : 'border-black/8 bg-black/[0.03] dark:border-white/10 dark:bg-white/[0.03]'}"
             >
-              <span class="font-semibold opacity-75">Slide {sl.number}</span>
+              <span class="font-semibold opacity-75">{appStore.t('office.slideLabel', { n: sl.number })}</span>
               <span class="line-clamp-2 text-[11px] opacity-65">{sl.texts[0] || '—'}</span>
             </button>
           {/each}
@@ -1280,7 +1349,7 @@
               {/if}
 
               <div class="flex items-center justify-between px-1 text-xs opacity-65 tabular-nums">
-                <span>Slide {curSlide.number} / {slides.length}</span>
+                <span>{appStore.t('office.slideLabel', { n: curSlide.number })} / {slides.length}</span>
                 <div class="flex gap-2">
                   <button
                     type="button"
@@ -1308,7 +1377,7 @@
 
 {#if discardConfirm}
   <div
-    class="k-anim-backdrop fixed inset-0 z-[80] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+    class="k-anim-backdrop fixed inset-0 z-[80] flex items-center justify-center bg-black/55 p-4"
     role="dialog"
     aria-modal="true"
   >

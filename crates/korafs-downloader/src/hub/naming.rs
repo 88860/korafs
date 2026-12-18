@@ -4,45 +4,62 @@ use crate::model::DownloadTask;
 use korafs_core::error::AppError;
 use std::sync::OnceLock;
 
-pub(super) fn shared_probe_client() -> &'static reqwest::Client {
+struct PublicOnlyProbeDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyProbeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if korafs_core::net::is_forbidden_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "forbidden host",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|a| korafs_core::net::is_non_public_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "non-public ip blocked",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+pub(crate) fn shared_probe_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(PublicOnlyProbeDnsResolver))
             .build()
             .unwrap_or_default()
     })
 }
 
-pub(super) fn is_public_probe_url(raw: &str) -> bool {
+pub(crate) fn is_public_probe_url(raw: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw) else { return false; };
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     let Some(host) = parsed.host_str() else { return false; };
     let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+    if korafs_core::net::is_forbidden_hostname(&lower) {
         return false;
     }
     if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                !(v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast())
-            }
-            std::net::IpAddr::V6(v6) => {
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local())
-            }
-        };
+        return !korafs_core::net::is_non_public_ip(ip);
     }
     true
 }
@@ -340,7 +357,7 @@ pub(super) async fn has_cross_engine_conflict(
 
     let enabled = hub.enabled_engines();
     let enabled_ref = &enabled;
-    let cache_fresh = std::time::Duration::from_secs(120);
+    let cache_fresh = std::time::Duration::from_secs(25);
     let probe_timeout = std::time::Duration::from_millis(100);
     let fetch_other = |eng: &'static str| async move {
         if eng == target_engine || !enabled_ref.contains(&eng) {

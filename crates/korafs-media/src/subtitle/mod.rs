@@ -12,8 +12,42 @@ use query::SubtitleQuery;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+/// 绑定连接阶段的公网专用 DNS 解析器：根除 DNS Rebinding TOCTOU 与代理绕过
+pub(crate) struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if korafs_core::net::is_forbidden_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "forbidden internal host",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no dns records",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if addrs.iter().any(|a| korafs_core::net::is_non_public_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "non-public ip blocked",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
 
 pub struct SubtitleManager {
     providers: Vec<Arc<dyn SubtitleProvider>>,
@@ -24,7 +58,13 @@ pub struct SubtitleManager {
 impl SubtitleManager {
     pub fn new(cfg: &SubtitlesConfig) -> Self {
         let (providers, local_roots) = build_providers(&cfg.providers);
-        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+            .build()
+            .unwrap_or_default();
         Self { providers, local_roots, client }
     }
 
@@ -426,10 +466,15 @@ pub async fn extract_embedded_subtitle(
     Query(q): Query<ExtractSubQuery>,
 ) -> Result<Response, AppError> {
     let (_, full, _) = core.mounts.resolve_for_user(&q.mount, &q.path, &user.root_dir, user.readonly, user.can_access_hidden())?;
-    let out = Command::new(&core.config.media.ffmpeg_bin)
-        .args(["-v", "error", "-i"]).arg(&full)
-        .args(["-map", &format!("0:{}", q.index), "-f", "webvtt", "pipe:1"])
-        .output().await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let mut cmd = Command::new(&core.config.media.ffmpeg_bin);
+    cmd.kill_on_drop(true)
+        .args(["-v", "error", "-i"])
+        .arg(&full)
+        .args(["-map", &format!("0:{}", q.index), "-f", "webvtt", "pipe:1"]);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| AppError::BadRequest("抽取内封字幕超时".into()))?
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     if !out.status.success() { return Err(AppError::BadRequest("Failed to extract subtitle track".into())); }
     let text = transform::normalize_to_utf8(&out.stdout);
     let shifted = if q.shift.abs() > 0.01 { transform::shift_vtt_or_srt(&text, q.shift) } else { text };
@@ -453,12 +498,19 @@ pub async fn serve_external_subtitle(
     Query(q): Query<ExternalSubQuery>,
 ) -> Result<Response, AppError> {
     let (_, full, _) = core.mounts.resolve_for_user(&q.mount, &q.path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub") {
+        return Err(AppError::BadRequest("不支持的字幕文件格式".into()));
+    }
+    let meta = tokio::fs::metadata(&full).await?;
+    if meta.len() > MAX_SUBTITLE_DOWNLOAD_BYTES as u64 {
+        return Err(AppError::BadRequest("字幕文件超过 15MB 限制".into()));
+    }
     let raw = tokio::fs::read(&full).await?;
     let text = transform::normalize_to_utf8(&raw);
     let shifted = if q.shift.abs() > 0.01 { transform::shift_vtt_or_srt(&text, q.shift) } else { text };
     if q.vtt == "1" || q.vtt.eq_ignore_ascii_case("true") {
-        let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("srt");
-        let vtt_text = transform::to_webvtt(&core.config.media.ffmpeg_bin, &shifted, ext).await;
+        let vtt_text = transform::to_webvtt(&core.config.media.ffmpeg_bin, &shifted, &ext).await;
         return Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "text/vtt; charset=utf-8").body(Body::from(vtt_text)).unwrap());
     }
     Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "text/plain; charset=utf-8").body(Body::from(shifted)).unwrap())
@@ -537,33 +589,10 @@ pub async fn apply_subtitle(
 const MAX_SUBTITLE_DOWNLOAD_BYTES: usize = 15 * 1024 * 1024;
 
 fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
-                || a == 0
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_public_ip(std::net::IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // link local fe80::/10
-        }
-    }
+    korafs_core::net::is_non_public_ip(ip)
 }
 
-async fn validate_public_http_url(raw_url: &str) -> Result<(), AppError> {
+pub(crate) async fn validate_public_http_url(raw_url: &str) -> Result<(), AppError> {
     let parsed = reqwest::Url::parse(raw_url)
         .map_err(|_| AppError::Forbidden("非法外部字幕链接".into()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -577,22 +606,18 @@ async fn validate_public_http_url(raw_url: &str) -> Result<(), AppError> {
         .ok_or_else(|| AppError::Forbidden("外部字幕链接缺少主机名".into()))?
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
+    if korafs_core::net::is_forbidden_hostname(&host) {
         return Err(AppError::Forbidden("禁止访问内网或本地地址".into()));
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    let bare_host = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&host);
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
         if is_non_public_ip(ip) {
             return Err(AppError::Forbidden("禁止访问内网或保留 IP 地址".into()));
         }
         return Ok(());
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
+    let addrs = tokio::net::lookup_host((bare_host, port))
         .await
         .map_err(|_| AppError::BadRequest("外部字幕域名解析失败".into()))?;
     let mut resolved_any = false;
@@ -625,7 +650,7 @@ async fn fetch_public_bytes(
         if let Some(ref r) = current_referer {
             req = req.header("Referer", r);
         }
-        let resp = req.send().await.map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut resp = req.send().await.map_err(|e| AppError::Internal(e.to_string()))?;
         if resp.status().is_redirection() {
             let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Err(AppError::BadRequest("外部字幕重定向缺少目标地址".into()));
@@ -644,11 +669,15 @@ async fn fetch_public_bytes(
         {
             return Err(AppError::BadRequest("字幕文件体积超过 15MB 限制".into()));
         }
-        let bytes = resp.bytes().await.map_err(|e| AppError::Internal(e.to_string()))?;
-        if bytes.len() > MAX_SUBTITLE_DOWNLOAD_BYTES {
-            return Err(AppError::BadRequest("字幕文件体积超过 15MB 限制".into()));
+        // 流式分块读取并实时强制 15MB 上限，防止恶意 chunked 流打爆内存
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| AppError::Internal(e.to_string()))? {
+            if out.len().saturating_add(chunk.len()) > MAX_SUBTITLE_DOWNLOAD_BYTES {
+                return Err(AppError::BadRequest("字幕文件体积超过 15MB 限制".into()));
+            }
+            out.extend_from_slice(&chunk);
         }
-        return Ok(bytes.to_vec());
+        return Ok(out);
     }
     Err(AppError::BadRequest("外部字幕重定向次数过多".into()))
 }
@@ -762,24 +791,39 @@ async fn maybe_gunzip(url: &str, bytes: Vec<u8>) -> Vec<u8> {
     if !is_gz {
         return bytes;
     }
-    if let Ok(mut child) = Command::new("gzip")
-        .arg("-dc")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&bytes).await;
-        }
-        if let Ok(out) = child.wait_with_output().await
-            && out.status.success()
-            && !out.stdout.is_empty()
+    // 纯 Rust 流式解压并严格限制 15MB 上限，根除 gzip 子进程 >64KB 管道死锁与压缩炸弹
+    let cloned = bytes.clone();
+    if let Ok(Some(decompressed)) = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let dec = flate2::read::GzDecoder::new(&cloned[..]);
+        let mut limited = dec.take((MAX_SUBTITLE_DOWNLOAD_BYTES + 1) as u64);
+        let mut out = Vec::new();
+        if limited.read_to_end(&mut out).is_ok()
+            && !out.is_empty()
+            && out.len() <= MAX_SUBTITLE_DOWNLOAD_BYTES
         {
-            return out.stdout;
+            Some(out)
+        } else {
+            None
         }
+    })
+    .await
+    {
+        return decompressed;
     }
     bytes
+}
+
+fn is_safe_sub_entry_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    if norm.is_empty() || norm.starts_with('/') || norm.contains('\0') {
+        return false;
+    }
+    let b = norm.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return false;
+    }
+    !norm.split('/').any(|s| s == "..")
 }
 
 async fn maybe_extract_archive(sevenzip_bin: &str, bytes: Vec<u8>, target_lang: &str) -> Vec<u8> {
@@ -795,56 +839,115 @@ async fn maybe_extract_archive(sevenzip_bin: &str, bytes: Vec<u8>, target_lang: 
     if tokio::fs::create_dir_all(&out_dir).await.is_err() {
         return bytes;
     }
+    struct TmpDirGuard(PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = TmpDirGuard(tmp_base.clone());
+
     let ext = if is_rar { "rar" } else if is_7z { "7z" } else { "zip" };
     let arc_path = tmp_base.join(format!("sub.{ext}"));
     if tokio::fs::write(&arc_path, &bytes).await.is_err() {
-        let _ = tokio::fs::remove_dir_all(&tmp_base).await;
         return bytes;
     }
 
-    let mut extracted = Command::new(sevenzip_bin)
+    // 1. 解包前先通过 7z l -slt 预检：拦截目录穿越、软链接条目、条目炸弹与体积炸弹（<= 32 MiB）
+    let mut probe_cmd = Command::new(sevenzip_bin);
+    probe_cmd
+        .kill_on_drop(true)
+        .args(["l", "-slt", "-ba", "-y", "--"])
+        .arg(&arc_path);
+    let probe_ok = match tokio::time::timeout(std::time::Duration::from_secs(5), probe_cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut entries = 0usize;
+            let mut total_sz = 0u64;
+            let mut safe = true;
+            for line in stdout.lines() {
+                if let Some(p) = line.strip_prefix("Path = ").map(str::trim) {
+                    entries += 1;
+                    if entries > 500 || !is_safe_sub_entry_path(p) {
+                        safe = false;
+                        break;
+                    }
+                } else if let Some(sz) = line.strip_prefix("Size = ").map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+                    total_sz = total_sz.saturating_add(sz);
+                    if total_sz > 32 * 1024 * 1024 {
+                        safe = false;
+                        break;
+                    }
+                } else if let Some(attr) = line.strip_prefix("Attributes = ").map(str::trim) {
+                    if attr.contains('l') || attr.contains('L') {
+                        safe = false;
+                        break;
+                    }
+                } else if line.starts_with("Symbolic Link = ") {
+                    safe = false;
+                    break;
+                }
+            }
+            safe
+        }
+        _ => false,
+    };
+    if !probe_ok {
+        return Vec::new();
+    }
+
+    let mut ext_cmd = Command::new(sevenzip_bin);
+    ext_cmd
+        .kill_on_drop(true)
         .arg("x")
         .arg("-y")
+        .arg("-snl")
         .arg(format!("-o{}", out_dir.display()))
+        .arg("--")
         .arg(&arc_path)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .stderr(std::process::Stdio::null());
+    let extracted = tokio::time::timeout(std::time::Duration::from_secs(10), ext_cmd.status())
         .await
+        .ok()
+        .and_then(|r| r.ok())
         .map(|st| st.success())
         .unwrap_or(false);
 
-    if !extracted && is_zip {
-        extracted = Command::new("unzip")
-            .args(["-o", "-q"])
-            .arg(&arc_path)
-            .arg("-d")
-            .arg(&out_dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .map(|st| st.success())
-            .unwrap_or(false);
-    }
-
     let mut best: Option<(i32, Vec<u8>)> = None;
+    let canon_out = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
     if extracted {
-        let mut stack = vec![out_dir.clone()];
+        let mut stack = vec![canon_out.clone()];
         let prefer_tw = target_lang.eq_ignore_ascii_case("zh-tw");
         while let Some(dir) = stack.pop() {
             if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
                 while let Ok(Some(ent)) = rd.next_entry().await {
                     let path = ent.path();
-                    if path.is_dir() {
-                        stack.push(path);
+                    // 严格使用 symlink_metadata 拦截任何软链接，杜绝读取宿主机文件
+                    let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
                         continue;
                     }
-                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+                    let Ok(canon) = path.canonicalize() else {
+                        continue;
+                    };
+                    if !canon.starts_with(&canon_out) {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        stack.push(canon);
+                        continue;
+                    }
+                    if !meta.is_file() || meta.len() > MAX_SUBTITLE_DOWNLOAD_BYTES as u64 {
+                        continue;
+                    }
+                    let fname = canon.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
                     if !(fname.ends_with(".ass") || fname.ends_with(".ssa") || fname.ends_with(".srt") || fname.ends_with(".vtt")) {
                         continue;
                     }
-                    if let Ok(data) = tokio::fs::read(&path).await
+                    if let Ok(data) = tokio::fs::read(&canon).await
                         && !data.is_empty()
                     {
                         let mut score = 0i32;
@@ -865,8 +968,7 @@ async fn maybe_extract_archive(sevenzip_bin: &str, bytes: Vec<u8>, target_lang: 
         }
     }
 
-    let _ = tokio::fs::remove_dir_all(&tmp_base).await;
-    best.map(|(_, d)| d).unwrap_or(bytes)
+    best.map(|(_, d)| d).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -919,7 +1021,8 @@ mod tests {
 }
 
 async fn probe_video_duration_ms(ffprobe_bin: &str, path: &std::path::Path) -> Option<i64> {
-    let fut = Command::new(ffprobe_bin)
+    let mut cmd = Command::new(ffprobe_bin);
+    cmd.kill_on_drop(true)
         .args([
             "-v",
             "error",
@@ -928,9 +1031,8 @@ async fn probe_video_duration_ms(ffprobe_bin: &str, path: &std::path::Path) -> O
             "-of",
             "default=noprint_wrappers=1:nokey=1",
         ])
-        .arg(path)
-        .output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(2), fut).await.ok()?.ok()?;
+        .arg(path);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
     }

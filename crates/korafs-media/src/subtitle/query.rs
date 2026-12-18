@@ -54,28 +54,38 @@ fn is_weak_title(s: &str) -> bool {
 }
 
 pub fn extract_catalog_code(raw: &str) -> Option<String> {
+    static DOMAIN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static FC2_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static HEYZO_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static STD_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
     let stem = raw.rsplit_once('.').map(|(s, _)| s).unwrap_or(raw);
     // 先剔除常见推广域名前缀（如 hhd800.com@、sis001.com@、18p2p.com@、big2048.com@），避免把 hhd800 误识别为番号
-    let domain_re = Regex::new(r"(?i)(?:https?://)?(?:www\.)?[a-z0-9-]+\.(?:com|net|org|cc|tv|me|cn|xyz|top|vip|la|co|io|info)@?").unwrap();
+    let domain_re = DOMAIN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:https?://)?(?:www\.)?[a-z0-9-]+\.(?:com|net|org|cc|tv|me|cn|xyz|top|vip|la|co|io|info)@?").unwrap()
+    });
     let cleaned = domain_re.replace_all(stem, " ");
     let upper = cleaned.to_uppercase();
 
-    let fc2_re = Regex::new(r"FC2[-_ ]?(?:PPV[-_ ]?)?(\d{5,7})").unwrap();
+    let fc2_re = FC2_RE.get_or_init(|| Regex::new(r"FC2[-_ ]?(?:PPV[-_ ]?)?(\d{5,7})").unwrap());
     if let Some(cap) = fc2_re.captures(&upper) {
         return Some(format!("FC2-PPV-{}", &cap[1]));
     }
-    let heyzo_re = Regex::new(r"HEYZO[-_ ]?(\d{4})").unwrap();
+    let heyzo_re = HEYZO_RE.get_or_init(|| Regex::new(r"HEYZO[-_ ]?(\d{4})").unwrap());
     if let Some(cap) = heyzo_re.captures(&upper) {
         return Some(format!("HEYZO-{}", &cap[1]));
     }
     // 支持带数字前缀的厂牌番号（如 3DSVR-1234、T28-567、259LUXU-1234）与标准番号（SSIS-001 / IPX-343 / START-100）
-    let std_re = Regex::new(r"(?:^|[^A-Z0-9])((?:\d{1,3})?[A-Z]{2,6}|T28|S2MBD|GAREA)([-_ ]?)(\d{3,5})(?:[^0-9]|$)").unwrap();
+    let std_re = STD_RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Z0-9])((?:\d{1,3})?[A-Z]{2,6}|T28|S2MBD|GAREA)([-_ ]?)(\d{3,5})(?:[^0-9]|$)").unwrap()
+    });
     for cap in std_re.captures_iter(&upper) {
         let prefix = &cap[1];
         let sep = &cap[2];
         let num = &cap[3];
-        // 排除普通电影名后紧跟上映年份被误判为番号（如 "Evil Dead Burn 2026"、"Dune 2021"、"Joker 2019"）
-        if sep == " " && num.len() == 4
+        // 排除普通电影名后紧跟上映年份被误判为番号（兼容空格、连字符、下划线，如 Dune-2021、Matrix_1999）
+        if matches!(sep, " " | "-" | "_")
+            && num.len() == 4
             && let Ok(yr) = num.parse::<u32>()
             && (1900..=2039).contains(&yr)
         {
@@ -87,6 +97,7 @@ pub fn extract_catalog_code(raw: &str) -> Option<String> {
                 | "PORT" | "PART" | "DISC" | "EP" | "SE" | "VOL" | "FPS"
                 | "BIT" | "HDR" | "SDR" | "AAC" | "DDP" | "DTS" | "AVC" | "HEVC" | "WEBDL"
                 | "X264" | "X265" | "H264" | "H265" | "MP4" | "MKV" | "AVI" | "WMV" | "HHD" | "SIS" | "KCF"
+                | "HD" | "FHD" | "UHD" | "SD" | "WEB" | "RIP" | "BLURAY"
         ) {
             continue;
         }
@@ -96,7 +107,8 @@ pub fn extract_catalog_code(raw: &str) -> Option<String> {
 }
 
 pub fn extract_year(raw: &str) -> Option<i32> {
-    let re = Regex::new(r"(?:^|[^0-9])(19\d{2}|20[0-3]\d)(?:[^0-9]|$)").ok()?;
+    static YEAR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = YEAR_RE.get_or_init(|| Regex::new(r"(?:^|[^0-9xX×])(19\d{2}|20[0-3]\d)(?:[^0-9xX×pP]|$)").unwrap());
     re.captures(raw).and_then(|c| c[1].parse::<i32>().ok())
 }
 
@@ -340,10 +352,14 @@ pub async fn infer_authoritative_title(
         return Some((None, code));
     }
     let cleaned = clean_title_candidate(raw);
-    let sub_noise = Regex::new(
-        r"(?i)(chs|cht|chi|zhs|zht|zh|cn|eng|en|jpn|ja|kor|ko|sub|subs|srt|ass|ssa|vtt|forced|sdh|hi|cc|orig|bilingual|dual)|简体|繁体|簡體|繁體|简英|繁英|简繁|双语|雙語|官方|特效|字幕"
-    ).ok()?;
-    let ws_re = Regex::new(r"\s+").ok()?;
+    static SUB_NOISE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static WS_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let sub_noise = SUB_NOISE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(chs|cht|chi|zhs|zht|zh|cn|eng|en|jpn|ja|kor|ko|sub|subs|srt|ass|ssa|vtt|forced|sdh|hi|cc|orig|bilingual|dual)\b|简体|繁体|簡體|繁體|简英|繁英|简繁|双语|雙語|官方|特效|字幕"
+        ).unwrap()
+    });
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
     let stripped = sub_noise.replace_all(&cleaned, " ");
     let normalized = ws_re.replace_all(stripped.trim(), " ").trim().to_string();
     if normalized.len() < 2 {

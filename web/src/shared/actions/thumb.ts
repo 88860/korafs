@@ -15,20 +15,30 @@ interface QueueTask {
   node: HTMLImageElement;
   cancelled: boolean;
   priority: 'high' | 'low';
-  onDone: (ok: boolean, aborted: boolean, retryable?: boolean) => void;
+  controller?: AbortController;
+  onDone: (ok: boolean, aborted: boolean, retryable?: boolean, permanent?: boolean) => void;
 }
 
 interface ThumbInstance {
+  node: HTMLImageElement;
   resume: (retryFailed?: boolean) => void;
   cancelRetry: () => void;
 }
 
 const blobCache = new Map<string, string>();
+const permanentFailedUrls = new Set<string>();
 const highPriorityQueue: QueueTask[] = [];
 const folderPreloadQueue: QueueTask[] = [];
 const inFlightControllers = new Set<AbortController>();
 const mountedThumbs = new Set<ThumbInstance>();
 let activeCount = 0;
+
+function isBlobUrlInUse(blobUrl: string): boolean {
+  for (const inst of mountedThumbs) {
+    if (inst.node.isConnected && inst.node.src === blobUrl) return true;
+  }
+  return false;
+}
 
 function getCached(url: string): string | undefined {
   const hit = blobCache.get(url);
@@ -42,14 +52,16 @@ function getCached(url: string): string | undefined {
 function setCached(url: string, blobUrl: string) {
   if (blobCache.has(url)) {
     const old = blobCache.get(url)!;
-    if (old !== blobUrl) URL.revokeObjectURL(old);
+    if (old !== blobUrl && !isBlobUrlInUse(old)) URL.revokeObjectURL(old);
     blobCache.delete(url);
   } else if (blobCache.size >= MAX_CACHE) {
-    const oldestKey = blobCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      const oldestUrl = blobCache.get(oldestKey);
-      if (oldestUrl) URL.revokeObjectURL(oldestUrl);
-      blobCache.delete(oldestKey);
+    // 优先驱逐当前不在 DOM 中展示的最老缓存，避免大目录超过 512 项时吊销可视区缩略图
+    for (const [k, v] of blobCache.entries()) {
+      if (!isBlobUrlInUse(v)) {
+        URL.revokeObjectURL(v);
+        blobCache.delete(k);
+        break;
+      }
     }
   }
   blobCache.set(url, blobUrl);
@@ -102,6 +114,7 @@ function pumpQueue() {
 
     activeCount += 1;
     const ctrl = new AbortController();
+    task.controller = ctrl;
     inFlightControllers.add(ctrl);
     let timedOut = false;
     const timeoutId = setTimeout(() => {
@@ -125,20 +138,25 @@ function pumpQueue() {
         if (!task.cancelled && task.node.isConnected) {
           task.node.src = objUrl;
           task.node.dataset.thumbState = 'loaded';
-          task.onDone(true, false, false);
+          task.onDone(true, false, false, false);
         } else {
-          task.onDone(false, true, false);
+          task.onDone(false, true, false, false);
         }
       })
       .catch((err: unknown) => {
         const aborted = !timedOut && (ctrl.signal.aborted || task.cancelled);
         const status = Number((err as { status?: unknown } | null)?.status || 0);
-        const nonRetryable = status === 403 || status === 404 || status === 415 || status === 422 || status === 425;
+        const permanent = status === 415 || status === 422;
+        const nonRetryable = status === 403 || status === 404 || permanent || status === 425;
+        if (permanent) {
+          if (permanentFailedUrls.size > 2048) permanentFailedUrls.clear();
+          permanentFailedUrls.add(task.url);
+        }
         if (!aborted && task.node.isConnected) {
           task.node.dataset.thumbState = 'error';
           task.node.dispatchEvent(new Event('error'));
         }
-        task.onDone(false, aborted, !nonRetryable);
+        task.onDone(false, aborted, !nonRetryable, permanent);
       })
       .finally(() => {
         clearTimeout(timeoutId);
@@ -177,24 +195,49 @@ export function resumePendingThumbs(retryFailed = false) {
   }
 }
 
+/** 退出登录或切换账号时彻底清空私有缩略图 Blob 缓存并释放内存 */
+export function clearAllThumbCache() {
+  abortPendingThumbs();
+  for (const blobUrl of blobCache.values()) {
+    URL.revokeObjectURL(blobUrl);
+  }
+  blobCache.clear();
+  permanentFailedUrls.clear();
+}
+
+function parseThumbKeyParams(url: string): { mount: string; path: string } | null {
+  try {
+    const u = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    return {
+      mount: u.searchParams.get('mount') || '',
+      path: (u.searchParams.get('path') || '').replace(/^\/+|\/+$/g, ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** 删除、重命名或移动文件/目录后，同步清除前端内存中的缩略图 Blob 缓存，防止旧缩略图残留 */
 export function evictThumbCache(mount: string, paths?: string[]) {
-  const mountNeedle = `mount=${encodeURIComponent(mount)}`;
-  const prefixes = (paths ?? [])
+  const cleanPaths = (paths ?? [])
     .filter(Boolean)
-    .map((p) => {
-      const clean = p.replace(/^\/+|\/+$/g, '');
-      const enc = encodeURIComponent(clean);
-      return [`path=${enc}&`, `path=${enc}%2F`, `path=${enc}%2f`];
-    })
-    .flat();
+    .map((p) => p.replace(/^\/+|\/+$/g, ''));
+
+  const matches = (key: string): boolean => {
+    const parsed = parseThumbKeyParams(key);
+    if (!parsed || parsed.mount !== mount) return false;
+    if (cleanPaths.length === 0) return true;
+    return cleanPaths.some((cp) => parsed.path === cp || parsed.path.startsWith(`${cp}/`));
+  };
 
   for (const [key, blobUrl] of [...blobCache.entries()]) {
-    if (!key.includes(mountNeedle)) continue;
-    if (prefixes.length === 0 || prefixes.some((pref) => key.includes(pref) || key.endsWith(pref.slice(0, -1)))) {
+    if (matches(key)) {
       URL.revokeObjectURL(blobUrl);
       blobCache.delete(key);
     }
+  }
+  for (const key of [...permanentFailedUrls]) {
+    if (matches(key)) permanentFailedUrls.delete(key);
   }
 }
 
@@ -238,7 +281,16 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
     }
     if (currentTask) {
       currentTask.cancelled = true;
+      currentTask.controller?.abort();
+      removeFromQueue(highPriorityQueue, currentTask);
+      removeFromQueue(folderPreloadQueue, currentTask);
       currentTask = null;
+    }
+    if (permanentFailedUrls.has(targetUrl)) {
+      failed = true;
+      node.dataset.thumbState = 'error';
+      node.dispatchEvent(new Event('error'));
+      return;
     }
     const cached = getCached(targetUrl);
     if (cached) {
@@ -252,10 +304,10 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
       node,
       cancelled: false,
       priority,
-      onDone: (ok, aborted, retryable = true) => {
-        if (currentTask === task) {
-          currentTask = null;
-        }
+      onDone: (ok, aborted, retryable = true, permanent = false) => {
+        // 若已被更新的 task 取代，禁止旧回调覆盖新任务的 inQueue / failed 状态
+        if (currentTask !== task) return;
+        currentTask = null;
         inQueue = false;
         if (ok) {
           loaded = true;
@@ -263,6 +315,10 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
           retryCount = 0;
           clearRetryTimer();
         } else if (!aborted) {
+          if (permanent) {
+            failed = true;
+            return;
+          }
           const delays = [2000, 5000, 12000, 25000];
           if (retryable && retryCount < delays.length && node.isConnected && currentUrl === targetUrl) {
             const delay = delays[retryCount];
@@ -283,7 +339,7 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
               observer = new IntersectionObserver(
                 (entries) => {
                   const isNow = entries.some((e) => e.isIntersecting);
-                  if (isNow && !wasIntersecting && failed && !loaded) {
+                  if (isNow && !wasIntersecting && failed && !loaded && !permanentFailedUrls.has(currentUrl)) {
                     observer?.disconnect();
                     observer = null;
                     failed = false;
@@ -313,6 +369,12 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
     observer?.disconnect();
     observer = null;
     if (!targetUrl || loaded) return;
+    if (permanentFailedUrls.has(targetUrl)) {
+      failed = true;
+      node.dataset.thumbState = 'error';
+      node.dispatchEvent(new Event('error'));
+      return;
+    }
     const cached = getCached(targetUrl);
     if (cached) {
       setLoaded(cached);
@@ -341,8 +403,9 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
   };
 
   const inst: ThumbInstance = {
+    node,
     resume(retryFailed = false) {
-      if (retryFailed && failed) {
+      if (retryFailed && failed && !permanentFailedUrls.has(currentUrl)) {
         failed = false;
         retryCount = 0;
       }
@@ -374,6 +437,9 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
       clearRetryTimer();
       if (currentTask) {
         currentTask.cancelled = true;
+        currentTask.controller?.abort();
+        removeFromQueue(highPriorityQueue, currentTask);
+        removeFromQueue(folderPreloadQueue, currentTask);
         currentTask = null;
       }
       node.removeAttribute('src');
@@ -386,6 +452,9 @@ export function lazyThumb(node: HTMLImageElement, url: string) {
       observer = null;
       if (currentTask) {
         currentTask.cancelled = true;
+        currentTask.controller?.abort();
+        removeFromQueue(highPriorityQueue, currentTask);
+        removeFromQueue(folderPreloadQueue, currentTask);
         currentTask = null;
       }
     },

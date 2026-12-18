@@ -279,6 +279,10 @@ pub async fn run_uninstall(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
             rm_any(&data_dir.join("thumbs"), &mut removed);
             rm_any(&data_dir.join(".chown_marks"), &mut removed);
             rm_any(&data_dir.join("tls"), &mut removed);
+            for ext in ["jpg", "png", "webp", "svg", "gif", "ico"] {
+                rm_any(&data_dir.join(format!("custom_bg.{ext}")), &mut removed);
+                rm_any(&data_dir.join(format!("site_icon.{ext}")), &mut removed);
+            }
             for empty_candidate in [
                 data_dir,
                 dir.join(".local/bin"),

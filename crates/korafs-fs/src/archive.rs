@@ -1,5 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
+    http::HeaderMap,
     Json,
 };
 use korafs_auth::jwt::AuthUser;
@@ -35,7 +36,7 @@ pub struct ArchiveListResp {
     pub entries: Vec<ArchiveEntry>,
 }
 
-fn resolve_sevenzip_bin(configured: &str) -> Result<String, AppError> {
+pub(crate) fn resolve_sevenzip_bin(configured: &str) -> Result<String, AppError> {
     let mut candidates: Vec<&str> = Vec::new();
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
@@ -129,17 +130,39 @@ fn classify_7z_error(raw: &str, had_pw: bool) -> AppError {
 
 pub async fn list_archive(
     user: AuthUser,
+    headers: HeaderMap,
     State(core): State<CoreState>,
     Query(q): Query<ArchiveListQuery>,
 ) -> Result<Json<ArchiveListResp>, AppError> {
     let (_, full, _) = core.mounts.resolve_for_user(&q.mount, &q.path, &user.root_dir, user.readonly, user.can_access_hidden())?;
-    let pw_str = q.password.as_deref().unwrap_or("");
+    let header_pw = headers
+        .get("x-archive-password-b64")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|b64| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        })
+        .or_else(|| {
+            headers
+                .get("x-archive-password")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        });
+    let pw_owned = header_pw.or(q.password).unwrap_or_default();
+    let pw_str = pw_owned.as_str();
     let bin = resolve_sevenzip_bin(&core.config.media.sevenzip_bin)?;
     let mut cmd = Command::new(&bin);
+    cmd.kill_on_drop(true);
     cmd.args(["l", "-slt", "-ba", "-y"]);
     cmd.arg(format!("-p{pw_str}"));
     cmd.arg("--").arg(&full);
-    let out = cmd.output().await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| AppError::BadRequest("读取压缩包目录超时".into()))?
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     if !out.status.success() {
         let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         return Err(classify_7z_error(&combined, !pw_str.is_empty()));
@@ -314,15 +337,8 @@ pub async fn extract_archive(
     // 仅对支持加密的归档格式（zip/7z/rar）做限时快速头校验，tar/gz/xz/bz2/zst 等流式包直接进入后台任务，避免提交卡顿
     let bin = resolve_sevenzip_bin(&core.config.media.sevenzip_bin)?;
     let pw = req.password.unwrap_or_default();
-    let lower_arc = archive_full
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let may_encrypt = lower_arc.ends_with(".zip")
-        || lower_arc.ends_with(".7z")
-        || lower_arc.ends_with(".rar");
-    if may_encrypt {
+    // 对全部受支持压缩格式统一执行安全预检（防 Zip-Slip / 炸弹 / 条目数超限 / 加密校验），超时严格 fail-closed
+    {
         let mut probe_cmd = Command::new(&bin);
         probe_cmd.kill_on_drop(true);
         let max_extract_bytes = core.config.media.max_extract_gb.max(1).saturating_mul(1024 * 1024 * 1024);
@@ -331,63 +347,64 @@ pub async fn extract_archive(
             .arg(format!("-p{pw}"))
             .arg("--")
             .arg(&archive_full);
-        if let Ok(Ok(probe_out)) = tokio::time::timeout(
-            std::time::Duration::from_millis(1500),
+        let probe_out = tokio::time::timeout(
+            std::time::Duration::from_millis(5000),
             probe_cmd.output(),
         )
         .await
-        {
-            if !probe_out.status.success() {
-                let combined = format!("{}\n{}", String::from_utf8_lossy(&probe_out.stdout), String::from_utf8_lossy(&probe_out.stderr));
-                return Err(classify_7z_error(&combined, !pw.is_empty()));
-            }
-            let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
-            let mut declared_total: u64 = 0;
-            let mut entry_count: u64 = 0;
-            for ln in probe_stdout.lines() {
-                if let Some(p) = ln.strip_prefix("Path = ").map(str::trim) {
-                    entry_count = entry_count.saturating_add(1);
-                    if entry_count > 200_000 {
-                        return Err(AppError::BadRequest("压缩包内文件数量超出安全上限".into()));
-                    }
-                    if !is_safe_archive_entry_path(p) {
-                        return Err(AppError::Forbidden("检测到不安全的压缩包路径（拒绝目录穿越或绝对路径）".into()));
-                    }
-                } else if let Some(sz) = ln.strip_prefix("Size = ").map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
-                    declared_total = declared_total.saturating_add(sz);
-                    if declared_total > max_extract_bytes {
-                        return Err(AppError::BadRequest(format!("压缩包解压体积超过安全上限 ({} GB)", core.config.media.max_extract_gb.max(1))));
-                    }
+        .map_err(|_| AppError::BadRequest("压缩包安全预检超时，请拆分后重试".into()))?
+        .map_err(|e| AppError::Internal(format!("压缩包预检失败: {e}")))?;
+
+        if !probe_out.status.success() {
+            let combined = format!("{}\n{}", String::from_utf8_lossy(&probe_out.stdout), String::from_utf8_lossy(&probe_out.stderr));
+            return Err(classify_7z_error(&combined, !pw.is_empty()));
+        }
+        let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
+        let mut declared_total: u64 = 0;
+        let mut entry_count: u64 = 0;
+        for ln in probe_stdout.lines() {
+            if let Some(p) = ln.strip_prefix("Path = ").map(str::trim) {
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > 200_000 {
+                    return Err(AppError::BadRequest("压缩包内文件数量超出安全上限".into()));
+                }
+                if !is_safe_archive_entry_path(p) {
+                    return Err(AppError::Forbidden("检测到不安全的压缩包路径（拒绝目录穿越或绝对路径）".into()));
+                }
+            } else if let Some(sz) = ln.strip_prefix("Size = ").map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+                declared_total = declared_total.saturating_add(sz);
+                if declared_total > max_extract_bytes {
+                    return Err(AppError::BadRequest(format!("压缩包解压体积超过安全上限 ({} GB)", core.config.media.max_extract_gb.max(1))));
                 }
             }
-            let has_encrypted_body = probe_stdout.lines().any(|l| l.trim() == "Encrypted = +");
-            if has_encrypted_body && pw.is_empty() {
-                return Err(AppError::BadRequest("ARCHIVE_PASSWORD_REQUIRED: 该压缩包受密码保护，请输入解压密码".into()));
-            }
-            if has_encrypted_body {
-                let first_file = probe_stdout
-                    .split("\n\n")
-                    .find(|blk| blk.contains("Encrypted = +") && !blk.contains("Folder = +"))
-                    .and_then(|blk| blk.lines().find_map(|l| l.strip_prefix("Path = ").map(str::trim)));
-                if let Some(entry_name) = first_file {
-                    let mut test_cmd = Command::new(&bin);
-                    test_cmd.kill_on_drop(true);
-                    test_cmd
-                        .args(["t", "-y"])
-                        .arg(format!("-p{pw}"))
-                        .arg("--")
-                        .arg(&archive_full)
-                        .arg(entry_name);
-                    if let Ok(Ok(test_out)) = tokio::time::timeout(
-                        std::time::Duration::from_millis(1500),
-                        test_cmd.output(),
-                    )
-                    .await
-                        && !test_out.status.success()
-                    {
-                        let combined = format!("{}\n{}", String::from_utf8_lossy(&test_out.stdout), String::from_utf8_lossy(&test_out.stderr));
-                        return Err(classify_7z_error(&combined, true));
-                    }
+        }
+        let has_encrypted_body = probe_stdout.lines().any(|l| l.trim() == "Encrypted = +");
+        if has_encrypted_body && pw.is_empty() {
+            return Err(AppError::BadRequest("ARCHIVE_PASSWORD_REQUIRED: 该压缩包受密码保护，请输入解压密码".into()));
+        }
+        if has_encrypted_body {
+            let first_file = probe_stdout
+                .split("\n\n")
+                .find(|blk| blk.contains("Encrypted = +") && !blk.contains("Folder = +"))
+                .and_then(|blk| blk.lines().find_map(|l| l.strip_prefix("Path = ").map(str::trim)));
+            if let Some(entry_name) = first_file {
+                let mut test_cmd = Command::new(&bin);
+                test_cmd.kill_on_drop(true);
+                test_cmd
+                    .args(["t", "-y"])
+                    .arg(format!("-p{pw}"))
+                    .arg("--")
+                    .arg(&archive_full)
+                    .arg(entry_name);
+                if let Ok(Ok(test_out)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(3000),
+                    test_cmd.output(),
+                )
+                .await
+                    && !test_out.status.success()
+                {
+                    let combined = format!("{}\n{}", String::from_utf8_lossy(&test_out.stdout), String::from_utf8_lossy(&test_out.stderr));
+                    return Err(classify_7z_error(&combined, true));
                 }
             }
         }
@@ -503,7 +520,7 @@ pub async fn extract_archive(
 
 fn is_safe_archive_entry_path(raw: &str) -> bool {
     let norm = raw.trim().replace('\\', "/");
-    if norm.is_empty() || norm.starts_with('/') || norm.contains(' ') {
+    if norm.is_empty() || norm.starts_with('/') || norm.contains('\0') {
         return false;
     }
     let bytes = norm.as_bytes();
@@ -531,7 +548,8 @@ async fn sanitize_and_measure_staging(
                 let _ = tokio::fs::remove_file(&path).await;
                 continue;
             }
-            if !allow_hidden && name.starts_with('.') {
+            // 无条件剥离系统禁止目录/文件（.git / .env / .korafs_*），无隐藏权限时同时剥离隐藏项
+            if korafs_core::sandbox::is_forbidden_segment(&name) || (!allow_hidden && name.starts_with('.')) {
                 if meta.is_dir() {
                     let _ = tokio::fs::remove_dir_all(&path).await;
                 } else {
@@ -609,14 +627,21 @@ pub async fn compress_archive(
     if req.sources.is_empty() {
         return Err(AppError::BadRequest("未选择需要压缩的文件或目录".into()));
     }
-    let (mount, raw_out_full, _) = core.mounts.resolve_for_user(&req.mount, &req.output_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let allow_hidden = user.can_access_hidden();
+    let (mount, raw_out_full, out_clean_rel) = core.mounts.resolve_for_user(&req.mount, &req.output_path, &user.root_dir, user.readonly, allow_hidden)?;
     if mount.readonly {
         return Err(AppError::Forbidden("当前账号仅有只读权限".into()));
+    }
+    if out_clean_rel.is_empty() {
+        return Err(AppError::BadRequest("请指定有效的输出压缩包文件名".into()));
     }
 
     let mut srcs = Vec::new();
     for s in &req.sources {
-        let (_, p, _) = core.mounts.resolve_for_user(&req.mount, s, &user.root_dir, user.readonly, user.can_access_hidden())?;
+        let (_, p, s_rel) = core.mounts.resolve_for_user(&req.mount, s, &user.root_dir, user.readonly, allow_hidden)?;
+        if s_rel.is_empty() {
+            return Err(AppError::BadRequest("不能直接压缩整个根目录".into()));
+        }
         if !p.exists() {
             return Err(AppError::NotFound("待压缩的目标不存在".into()));
         }
@@ -692,9 +717,26 @@ pub async fn compress_archive(
             }
             let Ok(meta) = tokio::fs::symlink_metadata(&cur).await else { continue };
             if meta.file_type().is_symlink() {
-                let ok = cur.canonicalize().map(|c| c.starts_with(&scan_root)).unwrap_or(false);
+                let ok = cur
+                    .canonicalize()
+                    .ok()
+                    .and_then(|c| {
+                        let rel = c.strip_prefix(&scan_root).ok()?;
+                        for comp in rel.components() {
+                            if let std::path::Component::Normal(s) = comp {
+                                let seg = s.to_string_lossy();
+                                if korafs_core::sandbox::is_forbidden_segment(&seg)
+                                    || (!allow_hidden && seg.starts_with('.'))
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                        Some(())
+                    })
+                    .is_some();
                 if !ok {
-                    update_task(&core_bg.db, &tid, "failed", 0, "包含指向权限目录之外的软链接，拒绝压缩").await;
+                    update_task(&core_bg.db, &tid, "failed", 0, "包含指向权限目录之外或受限路径的软链接，拒绝压缩").await;
                     core_bg.task_tokens.remove(&tid);
                     return;
                 }
@@ -702,9 +744,24 @@ pub async fn compress_archive(
                 && let Ok(mut rd) = tokio::fs::read_dir(&cur).await
             {
                 while let Ok(Some(ent)) = rd.next_entry().await {
+                    let ename = ent.file_name().to_string_lossy().into_owned();
+                    if korafs_core::sandbox::is_forbidden_segment(&ename) || (!allow_hidden && ename.starts_with('.')) {
+                        continue;
+                    }
                     scan_stack.push(ent.path());
                 }
             }
+        }
+        let mut exclude_args: Vec<&str> = vec![
+            "-xr!.git",
+            "-xr!.env",
+            "-xr!.env.*",
+            "-xr!.korafs_uploads",
+            "-xr!.korafs_tmp_*",
+            "-xr!.korafs_trash_*",
+        ];
+        if !allow_hidden {
+            exclude_args.push("-xr!.*");
         }
         let tmp_tar = out_full.with_file_name(format!(".korafs_tmp_{}.tar", &tid[..8]));
         let tmp_out_arg = tmp_out.to_string_lossy().trim_start_matches(r"\?").to_string();
@@ -715,6 +772,7 @@ pub async fn compress_archive(
             cmd1.kill_on_drop(true);
             cmd1.current_dir(&work_dir);
             cmd1.args(["a", "-y", "-bb0", "-bso0", "-bsp1", "-ttar"]);
+            cmd1.args(&exclude_args);
             cmd1.arg("--").arg(&tmp_tar_arg);
             for s in &rel_srcs {
                 cmd1.arg(s);
@@ -739,6 +797,7 @@ pub async fn compress_archive(
             cmd.kill_on_drop(true);
             cmd.current_dir(&work_dir);
             cmd.args(["a", "-y", "-bb0", "-bso0", "-bsp1", "-mmt=on"]);
+            cmd.args(&exclude_args);
             match fmt {
                 ArchiveFormat::SevenZ => {
                     cmd.args(["-t7z", mx]);
@@ -1078,7 +1137,7 @@ async fn create_task(core: &CoreState, user_id: i64, kind: &str, msg: &str) -> R
 }
 
 async fn update_task(db: &sqlx::SqlitePool, id: &str, status: &str, progress: i64, msg: &str) {
-    let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5")
+    let _ = sqlx::query("UPDATE tasks SET status=?1, progress=?2, message=?3, updated_at=?4 WHERE id=?5 AND status='running'")
         .bind(status)
         .bind(progress)
         .bind(msg)
@@ -1101,7 +1160,7 @@ mod tests {
         assert!(!is_safe_archive_entry_path("/etc/shadow"));
         assert!(!is_safe_archive_entry_path(r"..\windows\system32"));
         assert!(!is_safe_archive_entry_path("C:/evil.exe"));
-        assert!(!is_safe_archive_entry_path("foo bar"));
+        assert!(!is_safe_archive_entry_path("foo\0bar"));
     }
 
     #[tokio::test]

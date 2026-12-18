@@ -5,9 +5,8 @@ mod transfer;
 use serde::{Deserialize, Serialize};
 
 pub use listing::{
-    get_disk_usage, list_dir, mkdir, read_text, rename, save_text, toggle_hidden,
+    get_disk_usage, invalidate_dir_cache_for, list_dir, mkdir, read_text, rename, save_text, toggle_hidden,
 };
-pub(crate) use listing::invalidate_dir_cache_for;
 pub use properties::get_properties;
 pub use transfer::{copy_item, delete_batch, delete_item, move_item, transfer_batch};
 pub(crate) use transfer::unique_non_conflicting_path;

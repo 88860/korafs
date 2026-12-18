@@ -146,6 +146,9 @@ pub async fn serve_path_with_range(
     as_attachment: bool,
 ) -> Result<Response, AppError> {
     let meta = tokio::fs::metadata(full).await?;
+    if meta.is_dir() {
+        return Err(AppError::BadRequest("不能直接以文件流读取目录".into()));
+    }
     let file_size = meta.len();
     let filename = full.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     let mime = mime_guess::from_path(filename).first_or_octet_stream().to_string();

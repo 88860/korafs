@@ -1,14 +1,20 @@
 use crate::{jwt, password};
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::HeaderMap,
     Json,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use korafs_core::context::{extract_client_ip, CoreState};
+use korafs_core::context::{
+    extract_client_ip_with_peer, is_https_request_with_peer, CoreState, RequestPeerInfo,
+};
 use korafs_core::error::AppError;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+
+// 固定高成本哑 Argon2id 哈希：在用户名不存在时执行同等耗时验证，消除用户名枚举时间差
+const DUMMY_ARGON2_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
@@ -26,25 +32,32 @@ pub struct UserInfo {
     pub allow_hidden: bool,
 }
 
-fn is_https_request(headers: &HeaderMap, core: &CoreState) -> bool {
-    if core.config.server.tls.enabled {
-        return true;
-    }
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+async fn verify_password_async(pw: String, hash: String) -> bool {
+    tokio::task::spawn_blocking(move || password::verify_password(&pw, &hash))
+        .await
+        .unwrap_or(false)
+}
+
+async fn hash_password_async(pw: String) -> Result<String, AppError> {
+    tokio::task::spawn_blocking(move || password::hash_password(&pw).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .map_err(AppError::Internal)
 }
 
 pub async fn login(
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     jar: CookieJar,
     Json(req): Json<LoginRequest>,
 ) -> Result<(CookieJar, Json<UserInfo>), AppError> {
-    let ip = extract_client_ip(&headers);
+    let peer_ref = peer.as_ref().map(|e| &e.0);
+    let ip = extract_client_ip_with_peer(
+        &headers,
+        peer_ref.map(|p| p.peer_ip),
+        &core.config.server.trusted_proxies,
+    );
     let now = chrono::Utc::now().timestamp();
     if let Some(entry) = core.login_limiter.get(&ip) {
         let (fails, since) = *entry.value();
@@ -59,6 +72,7 @@ pub async fn login(
         .await?;
 
     let Some(row) = row_opt else {
+        let _ = verify_password_async(req.password.clone(), DUMMY_ARGON2_HASH.to_string()).await;
         record_login_failure(&core, &ip, now);
         return Err(AppError::Unauthorized("用户名或密码错误".into()));
     };
@@ -71,17 +85,18 @@ pub async fn login(
     let readonly = row.get::<i64, _>("readonly") != 0 && role != "admin";
     let allow_hidden = role == "admin" || (!readonly && row.get::<i64, _>("allow_hidden") != 0);
 
-    if !password::verify_password(&req.password, &hash) {
+    if !verify_password_async(req.password.clone(), hash.clone()).await {
         record_login_failure(&core, &ip, now);
         return Err(AppError::Unauthorized("用户名或密码错误".into()));
     }
 
     core.login_limiter.remove(&ip);
     let token = jwt::sign_token(id, &username, &role, &hash, &core.config.auth)?;
+    let secure = is_https_request_with_peer(&headers, peer_ref, &core.config.server.trusted_proxies);
     let cookie = Cookie::build(("korafs_token", token))
         .path("/")
         .http_only(true)
-        .secure(is_https_request(&headers, &core))
+        .secure(secure)
         .same_site(SameSite::Lax)
         .build();
 
@@ -101,11 +116,21 @@ fn record_login_failure(core: &CoreState, ip: &str, now: i64) {
     }
 }
 
-pub async fn logout(headers: HeaderMap, State(core): State<CoreState>, jar: CookieJar) -> CookieJar {
+pub async fn logout(
+    headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
+    State(core): State<CoreState>,
+    jar: CookieJar,
+) -> CookieJar {
+    let secure = is_https_request_with_peer(
+        &headers,
+        peer.as_ref().map(|e| &e.0),
+        &core.config.server.trusted_proxies,
+    );
     let removal = Cookie::build(("korafs_token", ""))
         .path("/")
         .http_only(true)
-        .secure(is_https_request(&headers, &core))
+        .secure(secure)
         .same_site(SameSite::Lax)
         .build();
     jar.remove(removal)
@@ -135,10 +160,26 @@ pub struct UpdateAccountRequest {
 pub async fn update_account(
     user: jwt::AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     jar: CookieJar,
     Json(req): Json<UpdateAccountRequest>,
 ) -> Result<(CookieJar, Json<UserInfo>), AppError> {
+    let peer_ref = peer.as_ref().map(|e| &e.0);
+    let ip = extract_client_ip_with_peer(
+        &headers,
+        peer_ref.map(|p| p.peer_ip),
+        &core.config.server.trusted_proxies,
+    );
+    let limit_key = format!("acct:{}:{ip}", user.user_id);
+    let now = chrono::Utc::now().timestamp();
+    if let Some(entry) = core.login_limiter.get(&limit_key) {
+        let (fails, since) = *entry.value();
+        if now - since < 300 && fails >= 8 {
+            return Err(AppError::TooManyRequests("密码校验失败次数过多，请 5 分钟后再试".into()));
+        }
+    }
+
     let row = sqlx::query("SELECT id, username, password_hash, role, root_dir, readonly, allow_hidden FROM users WHERE id = ?1")
         .bind(user.user_id)
         .fetch_optional(&core.db)
@@ -156,9 +197,11 @@ pub async fn update_account(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Unauthorized("请输入当前密码".into()))?;
-    if !password::verify_password(cur_pw, &old_hash) {
+    if !verify_password_async(cur_pw.to_string(), old_hash.clone()).await {
+        record_login_failure(&core, &limit_key, now);
         return Err(AppError::Unauthorized("当前密码错误".into()));
     }
+    core.login_limiter.remove(&limit_key);
 
     // 非管理员仅允许修改自己的密码，不允许改用户名或其他权限
     let next_username = if role == "admin" {
@@ -191,7 +234,7 @@ pub async fn update_account(
         if new_pw.len() < 6 {
             return Err(AppError::BadRequest("新密码长度至少 6 位".into()));
         }
-        password::hash_password(new_pw).map_err(|e| AppError::Internal(e.to_string()))?
+        hash_password_async(new_pw.to_string()).await?
     } else {
         old_hash
     };
@@ -204,10 +247,11 @@ pub async fn update_account(
         .await?;
 
     let token = jwt::sign_token(user.user_id, &next_username, &role, &next_hash, &core.config.auth)?;
+    let secure = is_https_request_with_peer(&headers, peer_ref, &core.config.server.trusted_proxies);
     let cookie = Cookie::build(("korafs_token", token))
         .path("/")
         .http_only(true)
-        .secure(is_https_request(&headers, &core))
+        .secure(secure)
         .same_site(SameSite::Lax)
         .build();
 
@@ -368,6 +412,7 @@ pub async fn admin_update_user(
     let mut root_dir: String = row.get("root_dir");
     let prev_root_dir = root_dir.clone();
     let prev_readonly: bool = row.get::<i64, _>("readonly") != 0;
+    let prev_allow_hidden: bool = role == "admin" || (!prev_readonly && row.get::<i64, _>("allow_hidden") != 0);
     let mut readonly: bool = prev_readonly;
     let mut allow_hidden: bool = row.get::<i64, _>("allow_hidden") != 0;
     let created_at: i64 = row.get("created_at");
@@ -398,7 +443,7 @@ pub async fn admin_update_user(
         if pw.len() < 6 {
             return Err(AppError::BadRequest("新密码长度至少 6 位".into()));
         }
-        hash = password::hash_password(pw).map_err(|e| AppError::Internal(e.to_string()))?;
+        hash = hash_password_async(pw.to_string()).await?;
     }
 
     sqlx::query("UPDATE users SET password_hash = ?1, role = ?2, root_dir = ?3, readonly = ?4, allow_hidden = ?5 WHERE id = ?6")
@@ -413,6 +458,7 @@ pub async fn admin_update_user(
 
     let root_changed = root_dir != prev_root_dir;
     let downgraded_ro = readonly && !prev_readonly;
+    let revoked_hidden = prev_allow_hidden && !allow_hidden;
     if root_changed || downgraded_ro {
         let task_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE user_id = ?1 AND status = 'running'")
             .bind(target_id)
@@ -422,6 +468,25 @@ pub async fn admin_update_user(
         for tid in &task_ids {
             if let Some((_, tok)) = core.task_tokens.remove(tid) {
                 tok.cancel();
+            }
+        }
+        // 先清理磁盘 .korafs_uploads/<id> 临时分片目录，再删除数据库记录
+        if let Ok(rows) = sqlx::query("SELECT id, mount FROM upload_sessions WHERE user_id = ?1")
+            .bind(target_id)
+            .fetch_all(&core.db)
+            .await
+        {
+            for r in rows {
+                let uid: String = r.get("id");
+                let mcol: String = r.get("mount");
+                let base_path = if let Some(dir) = mcol.strip_prefix("dir:") {
+                    Some(std::path::PathBuf::from(dir))
+                } else {
+                    core.mounts.get(&mcol).ok().map(|m| m.path)
+                };
+                if let Some(bp) = base_path {
+                    let _ = tokio::fs::remove_dir_all(bp.join(".korafs_uploads").join(&uid)).await;
+                }
             }
         }
         let _ = sqlx::query("DELETE FROM upload_sessions WHERE user_id = ?1")
@@ -438,6 +503,34 @@ pub async fn admin_update_user(
             .bind(target_id)
             .execute(&core.db)
             .await;
+    } else if revoked_hidden {
+        // 撤销隐藏访问权时，同步清理该账号已创建的隐藏路径分享与直链票据
+        if let Ok(share_rows) = sqlx::query("SELECT token, rel_path FROM shares WHERE created_by = ?1")
+            .bind(target_id)
+            .fetch_all(&core.db)
+            .await
+        {
+            for r in share_rows {
+                let tok: String = r.get("token");
+                let rp: String = r.get("rel_path");
+                if korafs_core::sandbox::has_hidden_segment(&rp) {
+                    let _ = sqlx::query("DELETE FROM shares WHERE token = ?1").bind(&tok).execute(&core.db).await;
+                }
+            }
+        }
+        if let Ok(ticket_rows) = sqlx::query("SELECT ticket, rel_path FROM direct_tickets WHERE created_by = ?1")
+            .bind(target_id)
+            .fetch_all(&core.db)
+            .await
+        {
+            for r in ticket_rows {
+                let tk: String = r.get("ticket");
+                let rp: String = r.get("rel_path");
+                if korafs_core::sandbox::has_hidden_segment(&rp) {
+                    let _ = sqlx::query("DELETE FROM direct_tickets WHERE ticket = ?1").bind(&tk).execute(&core.db).await;
+                }
+            }
+        }
     }
 
     Ok(Json(AdminUserItem { id: target_id, username, role, root_dir, readonly, allow_hidden, created_at }))

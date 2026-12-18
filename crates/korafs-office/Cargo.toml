@@ -16,3 +16,4 @@ sha2.workspace = true
 chrono.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+uuid.workspace = true

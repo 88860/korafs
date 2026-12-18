@@ -97,15 +97,23 @@
     loadPickerDirs(next);
   }
 
+  function encodeUtf8Base64(text: string): string {
+    const bytes = new TextEncoder().encode(text);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
   async function loadList(pwAttempt?: string) {
     loading = true;
     error = '';
     passwordError = '';
     try {
       const pwVal = pwAttempt !== undefined ? pwAttempt : password;
-      const pw = pwVal ? `&password=${encodeURIComponent(pwVal)}` : '';
+      const headers = pwVal ? { 'X-Archive-Password-B64': encodeUtf8Base64(pwVal) } : undefined;
       const res = await api<ArchiveListResp | ArchiveEntry[]>(
-        `/fs/archive/list?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}${pw}`
+        `/fs/archive/list?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}`,
+        headers ? { headers } : undefined,
       );
       if (Array.isArray(res)) {
         entries = res;
@@ -252,7 +260,7 @@
 <div
   use:portal
   use:backdropClose={onClose}
-  class="k-anim-backdrop fixed inset-0 z-[65] flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
+  class="k-anim-backdrop fixed inset-0 z-[65] flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
 >
   <div class="glass-float k-anim-sheet flex max-h-[88vh] w-full min-w-0 max-w-full flex-col overflow-hidden rounded-t-3xl sm:max-w-2xl sm:rounded-2xl">
     <!-- 顶部栏 -->
@@ -387,6 +395,8 @@
             class="k-pill k-tap h-8 rounded-full bg-[var(--accent)] px-4 text-white"
           >{appStore.t('archive.inputPassword')}</button>
         </div>
+      {:else if entries.length === 0 && !error}
+        <div class="py-10 text-center opacity-60">{appStore.t('archive.empty')}</div>
       {:else if viewMode === 'grid'}
         <div class="grid grid-cols-2 gap-2.5 min-[420px]:grid-cols-3 sm:grid-cols-4" data-archive-entries="grid">
           {#each entries as ent}
@@ -443,7 +453,7 @@
   {#if showPasswordModal}
     <div
       use:backdropClose={() => (showPasswordModal = false)}
-      class="k-anim-backdrop fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      class="k-anim-backdrop fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4"
     >
       <form
         onsubmit={submitPasswordForm}
@@ -482,7 +492,7 @@
   {#if extractConflictModal}
     <div
       use:backdropClose={() => { if (!extracting) extractConflictModal = null; }}
-      class="k-anim-backdrop fixed inset-0 z-[72] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      class="k-anim-backdrop fixed inset-0 z-[72] flex items-center justify-center bg-black/60 p-4"
     >
       <div class="glass-float k-anim-pop w-full max-w-md space-y-3.5 rounded-xl p-5 text-xs shadow-lg">
         <div class="flex items-center justify-between gap-2">

@@ -191,20 +191,14 @@ fn lookup_tag_ci(tags: &serde_json::Value, keys: &[&str]) -> Option<String> {
 }
 
 async fn probe_archive_summary(sevenzip_bin: &str, full: &Path, ext: &str, size: u64) -> Option<serde_json::Value> {
-    let mut bin = sevenzip_bin.trim().to_string();
-    if bin.is_empty() {
-        bin = "7z".into();
-    }
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::process::Command::new(&bin)
-            .args(["l", "-slt", "-p"])
-            .arg(full)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let bin = crate::archive::resolve_sevenzip_bin(sevenzip_bin).ok()?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.kill_on_drop(true);
+    cmd.args(["l", "-slt", "-p"]).arg("--").arg(full);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let mut entry_count = 0u64;

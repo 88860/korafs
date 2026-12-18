@@ -329,7 +329,13 @@ struct CustomHttpItem { id: String, title: String, lang: String, format: String,
 impl SubtitleProvider for CustomHttpProvider {
     fn search<'a>(&'a self, query: &'a SubtitleQuery) -> Pin<Box<dyn Future<Output = Result<Vec<SubtitleCandidate>, String>> + Send + 'a>> {
         Box::pin(async move {
+            super::validate_public_http_url(&self.endpoint)
+                .await
+                .map_err(|e| e.to_string())?;
             let resp = self.client.post(&self.endpoint).json(query).send().await.map_err(|e| e.to_string())?;
+            if resp.status().is_redirection() {
+                return Err("custom subtitle provider redirect blocked".into());
+            }
             let data: CustomHttpResp = resp.json().await.map_err(|e| e.to_string())?;
             Ok(data.items.into_iter().map(|i| SubtitleCandidate {
                 id: i.id, provider: self.name.clone(), title: i.title, lang: i.lang,
@@ -1058,7 +1064,13 @@ pub fn build_providers(configs: &[SubtitleProviderConfig]) -> (Vec<Arc<dyn Subti
                 }
             }
             SubtitleProviderConfig::CustomHttp { name, endpoint, timeout_sec } => {
-                let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(*timeout_sec)).build().unwrap_or_default();
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(*timeout_sec))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .dns_resolver(Arc::new(super::PublicOnlyDnsResolver))
+                    .build()
+                    .unwrap_or_default();
                 list.push(Arc::new(CustomHttpProvider { name: name.clone(), endpoint: endpoint.clone(), client }));
             }
         }

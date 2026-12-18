@@ -53,6 +53,10 @@ async fn proxy_xunlei_ui_inner(
     } else {
         xl_cfg.url.trim().trim_end_matches('/').to_string()
     };
+    // 严格限定仅反代本机回环迅雷服务，禁止被用作通用 SSRF 跳板（SEC-06）
+    if !korafs_core::net::is_loopback_http_url(&base) {
+        return Err(AppError::Forbidden("迅雷反代仅允许连接本机回环地址".into()));
+    }
     let query = req
         .uri()
         .query()
@@ -88,16 +92,26 @@ async fn proxy_xunlei_ui_inner(
     }
     for (k, v) in headers.iter() {
         let name = k.as_str();
-        if (matches!(
+        if name == "cookie" {
+            // 严禁将 KoraFS 管理员登录态 korafs_token 转发至上游迅雷服务（SEC-04）
+            if let Ok(raw_cookie) = v.to_str() {
+                let filtered: Vec<&str> = raw_cookie
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|pair| {
+                        let cname = pair.split('=').next().unwrap_or("").trim();
+                        !cname.is_empty() && !cname.eq_ignore_ascii_case("korafs_token")
+                    })
+                    .collect();
+                if !filtered.is_empty() {
+                    out_req = out_req.header("cookie", filtered.join("; "));
+                }
+            }
+        } else if (matches!(
             name,
-            "content-type"
-                | "accept"
-                | "accept-language"
-                | "cookie"
-                | "user-agent"
-                | "pan-auth"
-                | "authorization"
+            "content-type" | "accept" | "accept-language" | "user-agent" | "pan-auth"
         ) || name.starts_with("x-"))
+            && !name.eq_ignore_ascii_case("x-korafs-direct-tls")
             && let Ok(val) = v.to_str()
         {
             out_req = out_req.header(name, val);
@@ -124,6 +138,11 @@ async fn proxy_xunlei_ui_inner(
         } else if name == "set-cookie"
             && let Ok(sc) = v.to_str()
         {
+            // 严禁上游通过 Set-Cookie 覆盖 KoraFS 登录态 korafs_token
+            let cookie_name = sc.split('=').next().unwrap_or("").trim();
+            if cookie_name.eq_ignore_ascii_case("korafs_token") {
+                continue;
+            }
             // 移除可能阻断同源 HTTP iframe 的 Secure / Domain 属性
             let cleaned: Vec<&str> = sc
                 .split(';')

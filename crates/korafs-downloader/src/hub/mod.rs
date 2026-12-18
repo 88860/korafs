@@ -1,6 +1,6 @@
 mod access;
 mod handlers;
-mod naming;
+pub(crate) mod naming;
 
 use crate::aria2::Aria2Engine;
 use crate::model::DownloadTask;
@@ -11,7 +11,7 @@ use korafs_core::config::DownloadersConfig;
 use korafs_core::error::AppError;
 use std::sync::RwLock;
 
-pub use access::{path_within_root, user_effective_root, verify_task_access};
+pub use access::{path_accessible_for_user, path_within_root, user_effective_root, verify_task_access};
 pub(crate) use access::{
     cleanup_meta_stage_dir, make_meta_stage_dir, sanitize_rel_path, sanitize_single_segment,
     spawn_zero_residue_cleanup,
@@ -169,7 +169,7 @@ impl DownloaderHub {
             self.update_engine_cache(engine, list.clone());
             list
         } else {
-            self.cached_engine_tasks(engine, std::time::Duration::from_secs(180))
+            self.cached_engine_tasks(engine, std::time::Duration::from_secs(25))
                 .unwrap_or_default()
         }
     }

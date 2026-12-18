@@ -746,6 +746,17 @@ impl TransmissionClient {
                 if d.is_empty() { None } else { Some(d) }
             });
         let stage_dir = dir.and_then(|d| crate::hub::make_meta_stage_dir(d, "tr"));
+        struct StageDirGuard {
+            dir: Option<std::path::PathBuf>,
+        }
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(ref sd) = self.dir {
+                    crate::hub::cleanup_meta_stage_dir(sd);
+                }
+            }
+        }
+        let mut stage_guard = StageDirGuard { dir: stage_dir.clone() };
         if let Some(ref sd) = stage_dir {
             args.insert("download-dir".into(), json!(sd.to_string_lossy()));
         } else if let Some(d) = dir {
@@ -757,14 +768,14 @@ impl TransmissionClient {
             .or_else(|| res["torrent-duplicate"]["hashString"].as_str())
             .ok_or_else(|| AppError::Internal("Transmission 未返回种子哈希".into()))?
             .to_string();
-        if let Some(sd) = stage_dir
+        if let Some(sd) = stage_guard.dir.take()
             && let Ok(mut map) = self.inspected_stage_dirs.lock()
         {
             map.insert(hash.clone(), sd);
         }
         self.attach_trackers_if_enabled(json!(&hash)).await;
 
-        let info = self
+        let info = match self
             .rpc(
                 "torrent-get",
                 json!({
@@ -772,7 +783,14 @@ impl TransmissionClient {
                     "fields": ["name", "files"]
                 }),
             )
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.action_with_opts(&hash, "delete", true).await;
+                return Err(e);
+            }
+        };
         let t = info["torrents"]
             .as_array()
             .and_then(|a| a.first())

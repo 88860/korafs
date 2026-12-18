@@ -8,6 +8,19 @@ pub async fn init_pool(db_path: &str) -> Result<SqlitePool, Box<dyn std::error::
     if let Some(parent) = Path::new(db_path).parent() {
         std::fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let p = Path::new(db_path);
+        if !p.exists() && !db_path.starts_with(":memory:") {
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(p);
+        }
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    }
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
@@ -24,6 +37,16 @@ pub async fn init_pool(db_path: &str) -> Result<SqlitePool, Box<dyn std::error::
         .unwrap_or(8);
     let pool = SqlitePoolOptions::new().max_connections(max_conns).connect_with(opts).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let fp = format!("{db_path}{suffix}");
+            if Path::new(&fp).exists() {
+                let _ = std::fs::set_permissions(&fp, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
     Ok(pool)
 }
 
@@ -52,14 +75,22 @@ pub async fn purge_thumbs_for_path(db: &SqlitePool, thumbs_dir: &Path, full_path
         .replace('%', "\\%")
         .replace('_', "\\_");
     let prefix = format!("{escaped}/%");
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT cache_rel FROM thumb_cache WHERE source_path = ?1 OR source_path LIKE ?2 ESCAPE '\\'",
+    let prefix_exact = format!("{exact}/");
+    // SQLite LIKE 默认对 ASCII 大小写不敏感，取回后在 Rust 层精确按区分大小写匹配，防止 Linux 大小写不同文件误删
+    let raw_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT cache_rel, source_path FROM thumb_cache WHERE source_path = ?1 OR source_path LIKE ?2 ESCAPE '\\'",
     )
     .bind(&exact)
     .bind(&prefix)
     .fetch_all(db)
     .await
     .unwrap_or_default();
+
+    let rows: Vec<String> = raw_rows
+        .into_iter()
+        .filter(|(_, src)| src == &exact || src.starts_with(&prefix_exact))
+        .map(|(rel, _)| rel)
+        .collect();
 
     for rel in &rows {
         let p = thumbs_dir.join(rel);
@@ -69,40 +100,49 @@ pub async fn purge_thumbs_for_path(db: &SqlitePool, thumbs_dir: &Path, full_path
         {
             let _ = tokio::fs::remove_dir(parent).await;
         }
-    }
-    if !rows.is_empty() {
-        let _ = sqlx::query(
-            "DELETE FROM thumb_cache WHERE source_path = ?1 OR source_path LIKE ?2 ESCAPE '\\'",
-        )
-        .bind(&exact)
-        .bind(&prefix)
-        .execute(db)
-        .await;
+        let _ = sqlx::query("DELETE FROM thumb_cache WHERE cache_rel = ?1")
+            .bind(rel)
+            .execute(db)
+            .await;
     }
 }
 
 /// 启动/定期清理：移除源文件已不存在的缩略图，以及无索引记录的孤立旧缩略图文件
 pub async fn sweep_orphan_thumbs(db: &SqlitePool, thumbs_dir: &Path) {
+    let sweep_cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(30))
+        .unwrap_or(std::time::UNIX_EPOCH);
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT cache_rel, source_path FROM thumb_cache")
             .fetch_all(db)
             .await
             .unwrap_or_default();
 
-    let mut valid_rels = HashSet::with_capacity(rows.len());
-    for (rel, src) in rows {
-        if Path::new(&src).exists() {
-            valid_rels.insert(rel);
-        } else {
-            let _ = tokio::fs::remove_file(thumbs_dir.join(&rel)).await;
-            let _ = sqlx::query("DELETE FROM thumb_cache WHERE cache_rel = ?1")
-                .bind(&rel)
-                .execute(db)
-                .await;
+    // 在阻塞池检查源文件是否存在，避免阻塞 Tokio 异步工作线程
+    let (valid_rels, stale_rels) = tokio::task::spawn_blocking(move || {
+        let mut valid = HashSet::with_capacity(rows.len());
+        let mut stale = Vec::new();
+        for (rel, src) in rows {
+            if Path::new(&src).exists() {
+                valid.insert(rel);
+            } else {
+                stale.push(rel);
+            }
         }
+        (valid, stale)
+    })
+    .await
+    .unwrap_or_default();
+
+    for rel in stale_rels {
+        let _ = tokio::fs::remove_file(thumbs_dir.join(&rel)).await;
+        let _ = sqlx::query("DELETE FROM thumb_cache WHERE cache_rel = ?1")
+            .bind(&rel)
+            .execute(db)
+            .await;
     }
 
-    // 扫描缩略图目录，清理无数据库索引的孤立缓存文件（防止历史遗留文件无限囤积）
+    // 扫描缩略图目录，清理无数据库索引的孤立旧缓存文件（跳过 30 秒内刚写入的缩略图，消除并发生成竞态）
     if let Ok(mut top_rd) = tokio::fs::read_dir(thumbs_dir).await {
         while let Ok(Some(sub)) = top_rd.next_entry().await {
             let sub_path = sub.path();
@@ -114,7 +154,17 @@ pub async fn sweep_orphan_thumbs(db: &SqlitePool, thumbs_dir: &Path) {
                         let fname = ent.file_name().to_string_lossy().into_owned();
                         let rel = format!("{sub_name}/{fname}");
                         if !valid_rels.contains(&rel) {
-                            let _ = tokio::fs::remove_file(ent.path()).await;
+                            let recent = ent
+                                .metadata()
+                                .await
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .is_some_and(|t| t >= sweep_cutoff);
+                            if recent {
+                                has_files = true;
+                            } else {
+                                let _ = tokio::fs::remove_file(ent.path()).await;
+                            }
                         } else {
                             has_files = true;
                         }

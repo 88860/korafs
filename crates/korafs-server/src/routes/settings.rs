@@ -361,6 +361,7 @@ pub(crate) async fn update_settings(
     let mut cfg = core.live_config.write().await;
 
     if let Some(dir_path) = valid_root_dir {
+        korafs_fs::ops::invalidate_dir_cache_for(&dir_path);
         core.mounts.set_root(dir_path);
         cfg.mounts = core.mounts.list_mounts();
     }
@@ -567,6 +568,7 @@ pub(crate) async fn serve_custom_bg(State(core): State<CoreState>) -> Result<Res
         ("webp", "image/webp"),
         ("svg", "image/svg+xml"),
         ("gif", "image/gif"),
+        ("ico", "image/x-icon"),
     ] {
         let p = dir.join(format!("custom_bg.{ext}"));
         if let Ok(bytes) = tokio::fs::read(&p).await {
@@ -637,18 +639,18 @@ pub(crate) async fn serve_site_icon(State(core): State<CoreState>) -> Result<Res
     Err(AppError::NotFound("站点图标不存在".into()))
 }
 
-fn parse_semver(s: &str) -> (u64, u64, u64) {
-    let clean = s
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("");
-    let mut parts = clean.split('.');
+fn parse_semver(s: &str) -> (u64, u64, u64, bool) {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or("");
+    let (core_ver, has_pre) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.is_empty()),
+        None => (without_build, false),
+    };
+    let mut parts = core_ver.split('.');
     let major = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
+    (major, minor, patch, !has_pre)
 }
 
 pub(crate) async fn check_update(user: AuthUser) -> Result<Json<serde_json::Value>, AppError> {
@@ -721,12 +723,13 @@ pub(crate) async fn check_update(user: AuthUser) -> Result<Json<serde_json::Valu
             .header("User-Agent", UA)
             .send()
             .await
-            && let Some(loc) = r2
+        {
+            if let Some(loc) = r2
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-        {
-            if let Some(tag) = extract_release_tag_from_location(loc) {
+                && let Some(tag) = extract_release_tag_from_location(loc)
+            {
                 let has_update = parse_semver(tag) > parse_semver(current);
                 return Ok(Json(serde_json::json!({
                     "current_version": current,
@@ -737,14 +740,16 @@ pub(crate) async fn check_update(user: AuthUser) -> Result<Json<serde_json::Valu
                     "published_at": "",
                 })));
             }
-            return Ok(Json(serde_json::json!({
-                "current_version": current,
-                "latest_version": current,
-                "has_update": false,
-                "release_url": releases_url,
-                "notes": "",
-                "published_at": "",
-            })));
+            if r2.status().is_success() || r2.status().is_redirection() {
+                return Ok(Json(serde_json::json!({
+                    "current_version": current,
+                    "latest_version": current,
+                    "has_update": false,
+                    "release_url": releases_url,
+                    "notes": "",
+                    "published_at": "",
+                })));
+            }
         }
     }
 
@@ -763,8 +768,9 @@ mod tests {
 
     #[test]
     fn semver_and_release_location_parsing() {
-        assert_eq!(parse_semver("v1.1.0"), (1, 1, 0));
+        assert_eq!(parse_semver("v1.1.0"), (1, 1, 0, true));
         assert!(parse_semver("v1.2.0") > parse_semver("v1.1.0"));
+        assert!(parse_semver("v1.2.0") > parse_semver("v1.2.0-rc.1"));
         assert!(parse_semver("v1.1.0") == parse_semver("1.1.0"));
         assert_eq!(
             extract_release_tag_from_location("https://github.com/88860/korafs/releases/tag/v1.1.0"),

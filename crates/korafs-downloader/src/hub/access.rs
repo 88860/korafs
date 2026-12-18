@@ -46,6 +46,30 @@ pub fn path_within_root(path: &std::path::Path, root: &std::path::Path) -> bool 
     check_path.starts_with(&root_canon)
 }
 
+/// 除沙箱目录包含校验外，额外拦截系统保留段（.git/.env/.korafs_*）以及无隐藏权限用户的隐藏目录任务
+pub fn path_accessible_for_user(path: &std::path::Path, root: &std::path::Path, allow_hidden: bool) -> bool {
+    if !path_within_root(path, root) {
+        return false;
+    }
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let p_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(rel) = p_canon.strip_prefix(&root_canon) else {
+        return false;
+    };
+    for comp in rel.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let seg = s.to_string_lossy();
+            if korafs_core::sandbox::is_forbidden_segment(&seg) {
+                return false;
+            }
+            if !allow_hidden && seg.starts_with('.') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn strip_root_display(path: &std::path::Path, root: &std::path::Path) -> String {
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let p_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -76,7 +100,7 @@ pub async fn verify_task_access(
         .into_iter()
         .find(|t| t.id == id)
         .ok_or_else(|| AppError::Forbidden("无权访问权限目录之外的下载任务".into()))?;
-    if !path_within_root(std::path::Path::new(&matched.save_path), &root) {
+    if !path_accessible_for_user(std::path::Path::new(&matched.save_path), &root, user.can_access_hidden()) {
         return Err(AppError::Forbidden("无权访问权限目录之外的下载任务".into()));
     }
     Ok(())
@@ -103,8 +127,8 @@ pub(super) fn resolve_user_save_path(core: &CoreState, user: &AuthUser, requeste
     } else {
         root_canon.join(raw_path)
     };
-    if !path_within_root(&candidate, &root_canon) {
-        return Err(AppError::Forbidden("无权将下载任务保存到权限目录之外".into()));
+    if !path_accessible_for_user(&candidate, &root_canon, user.can_access_hidden()) {
+        return Err(AppError::Forbidden("无权将下载任务保存到权限目录之外或隐藏目录".into()));
     }
     let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
     Ok(Some(resolved.to_string_lossy().into_owned()))

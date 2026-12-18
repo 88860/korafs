@@ -7,14 +7,33 @@ export interface DownloadTask {
   dl_speed: number; ul_speed: number; save_path: string; has_video?: boolean; created_at?: number; seen_complete?: number | null; error_message?: string | null;
 }
 
+let onUnauthorizedCallback: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorizedCallback = fn;
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const { headers: customHeaders, ...restInit } = init || {};
+  const mergedHeaders = new Headers(customHeaders);
+  if (!mergedHeaders.has('Content-Type') && !(restInit.body instanceof FormData)) {
+    mergedHeaders.set('Content-Type', 'application/json');
+  }
   const res = await fetch(`/api/v1${path}`, {
     credentials: 'include',
     cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
+    ...restInit,
+    headers: mergedHeaders,
   });
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !path.startsWith('/auth/login') &&
+      !path.startsWith('/auth/me') &&
+      !path.startsWith('/auth/account')
+    ) {
+      onUnauthorizedCallback?.();
+    }
     const err = await res.json().catch(() => ({ message: res.statusText }));
     throw new Error(err.message || res.statusText);
   }

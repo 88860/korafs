@@ -5,10 +5,13 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware,
     response::Response,
-    Json,
+    Extension, Json,
 };
 use korafs_auth::jwt::AuthUser;
-use korafs_core::{context::CoreState, error::AppError};
+use korafs_core::{
+    context::{CoreState, RequestPeerInfo},
+    error::AppError,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -22,7 +25,9 @@ pub(crate) async fn https_redirect_middleware(
     if path == "/api/v1/health" || path.starts_with("/.well-known/acme-challenge/") {
         return next.run(req).await;
     }
-    let is_https = korafs_core::context::is_https_request(req.headers());
+    let peer = req.extensions().get::<korafs_core::context::RequestPeerInfo>().copied();
+    let trusted = &state.core.config.server.trusted_proxies;
+    let is_https = korafs_core::context::is_https_request_with_peer(req.headers(), peer.as_ref(), trusted);
     if !is_https {
         let tls_cfg = state.core.live_config.read().await.server.tls.clone();
         if tls_cfg.enabled && tls_cfg.redirect_http {
@@ -33,23 +38,25 @@ pub(crate) async fn https_redirect_middleware(
                 } else {
                     tls_cfg.https_port
                 });
-                if let Some(host_raw) = req
-                    .headers()
-                    .get("x-forwarded-host")
-                    .or_else(|| req.headers().get(header::HOST))
+                let from_trusted_proxy = peer.is_some_and(|p| korafs_core::net::is_trusted_proxy_ip(p.peer_ip, trusted));
+                let raw_host_hdr = if from_trusted_proxy {
+                    req.headers().get("x-forwarded-host").or_else(|| req.headers().get(header::HOST))
+                } else {
+                    req.headers().get(header::HOST)
+                };
+                if let Some(sanitized) = raw_host_hdr
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.split(',').next())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .and_then(korafs_core::context::sanitize_host_authority)
                 {
-                    let host_only = if host_raw.starts_with('[') {
-                        host_raw
+                    let host_only = if sanitized.starts_with('[') {
+                        sanitized
                             .split(']')
                             .next()
                             .map(|h| format!("{h}]"))
-                            .unwrap_or_else(|| host_raw.to_string())
+                            .unwrap_or(sanitized)
                     } else {
-                        host_raw.split(':').next().unwrap_or(host_raw).to_string()
+                        sanitized.split(':').next().unwrap_or(&sanitized).to_string()
                     };
                     let authority = if target_port == 443 {
                         host_only
@@ -84,9 +91,11 @@ async fn build_tls_status_json(
     core: &CoreState,
     tls_mgr: &crate::tls::TlsManager,
     headers: &HeaderMap,
+    peer: Option<&RequestPeerInfo>,
 ) -> serde_json::Value {
     let cfg = core.live_config.read().await;
     let tls = cfg.server.tls.clone();
+    let trusted = &cfg.server.trusted_proxies;
     let cfg_dir = tls_config_dir(core);
     let cert_path = crate::tls::resolve_tls_path(&cfg_dir, &tls.cert_path, "cert.pem");
     let key_path = crate::tls::resolve_tls_path(&cfg_dir, &tls.key_path, "key.pem");
@@ -109,23 +118,24 @@ async fn build_tls_status_json(
         "active_port": active_port,
         "last_error": last_error,
         "cert_info": cert_info,
-        "detected_https": korafs_core::context::is_https_request(headers),
+        "detected_https": korafs_core::context::is_https_request_with_peer(headers, peer, trusted),
         "detected_via": korafs_core::context::detect_access_via(headers),
         "detected_host": korafs_core::context::extract_request_host(headers),
-        "detected_client_ip": korafs_core::context::extract_client_ip(headers),
+        "detected_client_ip": korafs_core::context::extract_client_ip_with_peer(headers, peer.map(|p| p.peer_ip), trusted),
     })
 }
 
 pub(crate) async fn get_tls_settings(
     user: AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     State(tls_mgr): State<Arc<crate::tls::TlsManager>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     if !user.is_admin() {
         return Err(AppError::Forbidden("仅管理员可查看 HTTPS 证书配置".into()));
     }
-    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers).await))
+    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers, peer.as_ref().map(|e| &e.0)).await))
 }
 
 #[derive(Deserialize)]
@@ -138,6 +148,7 @@ pub(crate) struct UpdateTlsReq {
 pub(crate) async fn update_tls_settings(
     user: AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     State(tls_mgr): State<Arc<crate::tls::TlsManager>>,
     Json(req): Json<UpdateTlsReq>,
@@ -173,7 +184,7 @@ pub(crate) async fn update_tls_settings(
         cfg.save(&core.config_path)
             .map_err(|e| AppError::Internal(format!("保存配置文件失败: {e}")))?;
     }
-    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers).await))
+    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers, peer.as_ref().map(|e| &e.0)).await))
 }
 
 #[derive(Deserialize)]
@@ -188,6 +199,7 @@ pub(crate) struct UploadTlsCertReq {
 pub(crate) async fn upload_tls_cert(
     user: AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     State(tls_mgr): State<Arc<crate::tls::TlsManager>>,
     Json(req): Json<UploadTlsCertReq>,
@@ -226,10 +238,17 @@ pub(crate) async fn upload_tls_cert(
     let cfg_dir = tls_config_dir(&core);
     let cert_path = crate::tls::resolve_tls_path(&cfg_dir, &next_tls.cert_path, "cert.pem");
     let key_path = crate::tls::resolve_tls_path(&cfg_dir, &next_tls.key_path, "key.pem");
+    let prev_cert = std::fs::read_to_string(&cert_path).ok();
+    let prev_key = std::fs::read_to_string(&key_path).ok();
     crate::tls::write_pem_files(&cert_path, &key_path, req.cert_pem.trim(), req.key_pem.trim())?;
 
-    // 2. 热加载并立即启停 HTTPS 监听
-    tls_mgr.apply_config(&cfg_dir, &listen_addr, &next_tls).await?;
+    // 2. 热加载并立即启停 HTTPS 监听；若失败则回滚旧证书文件
+    if let Err(e) = tls_mgr.apply_config(&cfg_dir, &listen_addr, &next_tls).await {
+        if let (Some(pc), Some(pk)) = (prev_cert, prev_key) {
+            let _ = crate::tls::write_pem_files(&cert_path, &key_path, &pc, &pk);
+        }
+        return Err(e);
+    }
 
     {
         let mut cfg = core.live_config.write().await;
@@ -237,7 +256,7 @@ pub(crate) async fn upload_tls_cert(
         cfg.save(&core.config_path)
             .map_err(|e| AppError::Internal(format!("保存配置文件失败: {e}")))?;
     }
-    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers).await))
+    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers, peer.as_ref().map(|e| &e.0)).await))
 }
 
 #[derive(Deserialize)]
@@ -253,6 +272,7 @@ pub(crate) struct SelfSignedTlsReq {
 pub(crate) async fn generate_self_signed_tls_cert(
     user: AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     State(tls_mgr): State<Arc<crate::tls::TlsManager>>,
     Json(req): Json<SelfSignedTlsReq>,
@@ -292,8 +312,15 @@ pub(crate) async fn generate_self_signed_tls_cert(
     let cfg_dir = tls_config_dir(&core);
     let cert_path = crate::tls::resolve_tls_path(&cfg_dir, &next_tls.cert_path, "cert.pem");
     let key_path = crate::tls::resolve_tls_path(&cfg_dir, &next_tls.key_path, "key.pem");
+    let prev_cert = std::fs::read_to_string(&cert_path).ok();
+    let prev_key = std::fs::read_to_string(&key_path).ok();
     crate::tls::write_pem_files(&cert_path, &key_path, cert_pem.trim(), key_pem.trim())?;
-    tls_mgr.apply_config(&cfg_dir, &listen_addr, &next_tls).await?;
+    if let Err(e) = tls_mgr.apply_config(&cfg_dir, &listen_addr, &next_tls).await {
+        if let (Some(pc), Some(pk)) = (prev_cert, prev_key) {
+            let _ = crate::tls::write_pem_files(&cert_path, &key_path, &pc, &pk);
+        }
+        return Err(e);
+    }
 
     {
         let mut cfg = core.live_config.write().await;
@@ -301,12 +328,13 @@ pub(crate) async fn generate_self_signed_tls_cert(
         cfg.save(&core.config_path)
             .map_err(|e| AppError::Internal(format!("保存配置文件失败: {e}")))?;
     }
-    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers).await))
+    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers, peer.as_ref().map(|e| &e.0)).await))
 }
 
 pub(crate) async fn reload_tls_cert(
     user: AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     State(tls_mgr): State<Arc<crate::tls::TlsManager>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -319,12 +347,13 @@ pub(crate) async fn reload_tls_cert(
     };
     let cfg_dir = tls_config_dir(&core);
     tls_mgr.apply_config(&cfg_dir, &listen_addr, &tls_cfg).await?;
-    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers).await))
+    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers, peer.as_ref().map(|e| &e.0)).await))
 }
 
 pub(crate) async fn delete_tls_cert(
     user: AuthUser,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     State(tls_mgr): State<Arc<crate::tls::TlsManager>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -345,5 +374,5 @@ pub(crate) async fn delete_tls_cert(
         cfg.save(&core.config_path)
             .map_err(|e| AppError::Internal(format!("保存配置文件失败: {e}")))?;
     }
-    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers).await))
+    Ok(Json(build_tls_status_json(&core, &tls_mgr, &headers, peer.as_ref().map(|e| &e.0)).await))
 }

@@ -1,7 +1,7 @@
 import { api } from '../api/client';
 import { appStore } from './app.svelte';
 
-export interface BgJob {
+interface BgJob {
   id: string;
   kind: string;
   status: 'running' | 'done' | 'failed' | 'cancelled';

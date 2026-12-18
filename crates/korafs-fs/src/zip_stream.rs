@@ -212,7 +212,7 @@ fn collect_dir_recursive(
             continue;
         }
         let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".korafs_tmp_") || name == ".korafs_uploads" || name.starts_with(".korafs_trash") {
+        if korafs_core::sandbox::is_forbidden_segment(&name) {
             continue;
         }
         if !include_hidden && name.starts_with('.') {
@@ -261,10 +261,11 @@ pub async fn write_store_zip<W: tokio::io::AsyncWrite + Unpin>(
         lfh.extend_from_slice(&extra_len.to_le_bytes());
         lfh.extend_from_slice(name_bytes);
         if e.is_zip64_size {
+            // APPNOTE 4.5.3: 已知文件尺寸时在 LFH ZIP64 扩展块写入精确 64 位尺寸，兼容严格解压器
             lfh.extend_from_slice(&0x0001u16.to_le_bytes());
             lfh.extend_from_slice(&16u16.to_le_bytes());
-            lfh.extend_from_slice(&0u64.to_le_bytes());
-            lfh.extend_from_slice(&0u64.to_le_bytes());
+            lfh.extend_from_slice(&e.size.to_le_bytes());
+            lfh.extend_from_slice(&e.size.to_le_bytes());
         }
         w.write_all(&lfh).await?;
 
@@ -473,8 +474,8 @@ pub async fn write_store_zip_range<W: tokio::io::AsyncWrite + Unpin>(
         if e.is_zip64_size {
             lfh.extend_from_slice(&0x0001u16.to_le_bytes());
             lfh.extend_from_slice(&16u16.to_le_bytes());
-            lfh.extend_from_slice(&0u64.to_le_bytes());
-            lfh.extend_from_slice(&0u64.to_le_bytes());
+            lfh.extend_from_slice(&e.size.to_le_bytes());
+            lfh.extend_from_slice(&e.size.to_le_bytes());
         }
         emit_slice(&mut w, &mut pos, start, end, &lfh).await?;
 

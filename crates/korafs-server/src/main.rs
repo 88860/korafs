@@ -332,7 +332,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|(u, p, r)| (u.as_str(), p.as_str(), *r)),
     );
 
-    axum::serve(listener, app)
+    let http_app = app.layer(axum::middleware::from_fn(
+        |connect_info: axum::extract::ConnectInfo<SocketAddr>,
+         mut req: axum::extract::Request,
+         next: axum::middleware::Next| async move {
+            // 明文 HTTP 端口强制剥离外部可能伪造的内部直连 TLS 标记，并注入真实 TCP 对端信息
+            req.headers_mut().remove("x-korafs-direct-tls");
+            req.extensions_mut().insert(korafs_core::context::RequestPeerInfo {
+                peer_ip: connect_info.0.ip(),
+                is_direct_tls: false,
+            });
+            next.run(req).await
+        },
+    ));
+
+    axum::serve(
+        listener,
+        http_app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             let a2_cfg = app_state

@@ -333,9 +333,10 @@ impl QbEngine {
             let status = if st_low.contains("metadl") { "metadata" }
                 else if st_low.contains("error") || st == "missingFiles" || st == "unknown" { "error" }
                 else if st_low == "stoppedup"
+                    || st_low == "pausedup"
                     || ((st_low == "checkingup" || st_low == "moving" || st_low == "checkingresumedata") && is_complete_bytes)
                 { "completed" }
-                else if st_low.contains("stopped") { "paused" }
+                else if st_low.contains("stopped") || st_low == "pauseddl" { "paused" }
                 else if st.contains("UP") || st_low == "uploading" { "seeding" }
                 else if is_complete_bytes { "completed" }
                 else { "downloading" };
@@ -418,7 +419,8 @@ impl QbEngine {
                 if def.is_empty() { None } else { Some(def) }
             });
         let clean_rename = rename.map(str::trim).filter(|s| !s.is_empty());
-        let stage_dir = if clean_rename.is_some() {
+        let has_single_btih = !urls.contains('\n') && extract_btih(urls).is_some();
+        let stage_dir = if clean_rename.is_some() && has_single_btih {
             dir.and_then(|p| crate::hub::make_meta_stage_dir(p, "qb"))
         } else {
             None
@@ -638,6 +640,17 @@ impl QbEngine {
                 if d.is_empty() { None } else { Some(d) }
             });
         let stage_dir = dir.and_then(|d| crate::hub::make_meta_stage_dir(d, "qb"));
+        struct StageDirGuard {
+            dir: Option<std::path::PathBuf>,
+        }
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(ref sd) = self.dir {
+                    crate::hub::cleanup_meta_stage_dir(sd);
+                }
+            }
+        }
+        let mut stage_guard = StageDirGuard { dir: stage_dir.clone() };
         if let Some(ref sd) = stage_dir {
             fields.push(("autoTMM", "false".to_string()));
             fields.push(("savepath", sd.to_string_lossy().into_owned()));
@@ -689,7 +702,7 @@ impl QbEngine {
         if hash.is_empty() {
             return Err(AppError::BadRequest("未能读取种子任务信息（可能该种子已在下载列表中）".into()));
         }
-        if let Some(sd) = stage_dir
+        if let Some(sd) = stage_guard.dir.take()
             && let Ok(mut map) = self.inspected_stage_dirs.lock()
         {
             map.insert(hash.clone(), sd);
@@ -718,7 +731,7 @@ impl QbEngine {
             }
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
-        let _ = self.action(&hash, "delete").await;
+        let _ = self.action_with_opts(&hash, "delete", true).await;
         Err(AppError::BadRequest("未能解析种子内文件列表".into()))
     }
 
@@ -849,7 +862,7 @@ impl QbEngine {
                 let hash = self.hash.clone();
                 let stage_dir = self.stage_dir.clone();
                 tokio::spawn(async move {
-                    let _ = engine.action(&hash, "delete_files").await;
+                    let _ = engine.action_with_opts(&hash, "delete", true).await;
                     if let Ok(mut map) = engine.inspected_stage_dirs.lock() {
                         map.remove(&hash);
                     }
@@ -958,7 +971,7 @@ impl QbEngine {
         }
         if !existed {
             guard.armed = false;
-            let _ = self.action(&hash, "delete_files").await;
+            let _ = self.action_with_opts(&hash, "delete", true).await;
             if let Ok(mut map) = self.inspected_stage_dirs.lock() {
                 map.remove(&hash);
             }

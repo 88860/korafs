@@ -20,8 +20,15 @@ function installMobileWallpaperLock() {
     return false;
   };
 
-  let lastW = window.innerWidth;
-  let lockedH = window.innerHeight;
+  const readViewport = () => {
+    const vv = window.visualViewport;
+    return {
+      w: vv?.width ?? window.innerWidth,
+      h: vv?.height ?? window.innerHeight,
+    };
+  };
+
+  let { w: lastW, h: lockedH } = readViewport();
   let lastEditableFocusAt = 0;
   let blurTimer: ReturnType<typeof setTimeout> | null = null;
   let syncRaf = 0;
@@ -38,15 +45,14 @@ function installMobileWallpaperLock() {
   };
 
   const sync = () => {
+    const { w, h } = readViewport();
     if (!coarseQuery.matches) {
       rootStyle.removeProperty('--bg-lock-h');
       setKbFlag(false);
-      lastW = window.innerWidth;
-      lockedH = window.innerHeight;
+      lastW = w;
+      lockedH = h;
       return;
     }
-    const w = window.innerWidth;
-    const h = window.innerHeight;
     // 宽度变化代表横竖屏切换或平板分屏，立即解除旧高度锁定并同步新尺寸
     if (Math.abs(w - lastW) > 2) {
       lastW = w;
@@ -94,9 +100,10 @@ function installMobileWallpaperLock() {
   window.addEventListener('resize', scheduleSync, { passive: true });
   window.addEventListener('orientationchange', () => {
     setTimeout(() => {
-      lastW = window.innerWidth;
+      const { w, h } = readViewport();
+      lastW = w;
       setKbFlag(false);
-      if (coarseQuery.matches) applyLock(window.innerHeight);
+      if (coarseQuery.matches) applyLock(h);
     }, 180);
   }, { passive: true });
   window.visualViewport?.addEventListener('resize', scheduleSync, { passive: true });

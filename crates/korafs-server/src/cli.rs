@@ -141,7 +141,7 @@ pub fn print_startup_summary(
             if qb.password.trim().is_empty() {
                 "(空/本地免密)"
             } else {
-                qb.password.trim()
+                "(已设置)"
             },
             if qb.save_path.trim().is_empty() {
                 "(默认)"
@@ -163,7 +163,7 @@ pub fn print_startup_summary(
             if aria.secret.trim().is_empty() {
                 "(无)"
             } else {
-                aria.secret.trim()
+                "(已设置)"
             },
             if aria.save_path.trim().is_empty() {
                 "(默认)"
@@ -185,7 +185,7 @@ pub fn print_startup_summary(
             if cfg.webdav.password.trim().is_empty() {
                 "(未设置)"
             } else {
-                cfg.webdav.password.trim()
+                "(已设置)"
             },
             if cfg.webdav.root_dir.trim().is_empty() {
                 root_dir.as_str()

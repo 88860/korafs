@@ -1,14 +1,16 @@
 use crate::zip_stream::{write_store_zip_range, ZipPlan};
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, HeaderMap, Method, StatusCode},
     response::Response,
     Json,
 };
 use korafs_auth::jwt::AuthUser;
 use korafs_auth::share_sign::{sign_share, verify_share};
-use korafs_core::context::{extract_client_ip, resolve_dynamic_base_url, CoreState};
+use korafs_core::context::{
+    extract_client_ip_with_peer, resolve_dynamic_base_url, CoreState, RequestPeerInfo,
+};
 use korafs_core::error::AppError;
 use korafs_core::http_stream::{build_content_disposition, parse_byte_range, serve_file_optimal_for_user};
 use serde::{Deserialize, Serialize};
@@ -16,8 +18,16 @@ use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-fn check_link_rate_limit(core: &CoreState, headers: &HeaderMap) -> Result<(), AppError> {
-    let ip = extract_client_ip(headers);
+fn check_link_rate_limit(
+    core: &CoreState,
+    headers: &HeaderMap,
+    peer: Option<&RequestPeerInfo>,
+) -> Result<(), AppError> {
+    let ip = extract_client_ip_with_peer(
+        headers,
+        peer.map(|p| p.peer_ip),
+        &core.config.server.trusted_proxies,
+    );
     let now = chrono::Utc::now().timestamp();
     if core.link_limiter.len() > 2048 {
         core.link_limiter.retain(|_, (_, since)| now - *since < 60);
@@ -140,10 +150,14 @@ pub async fn create_share(
         .map(|list| list.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default();
 
-    let (stored_rel, is_dir, filename) = if raw_multi.len() >= 2 {
+    let (resolved_mount_name, stored_rel, is_dir, filename) = if raw_multi.len() >= 2 {
         let mut clean_rels = Vec::with_capacity(raw_multi.len());
+        let mut resolved_name = String::new();
         for p in &raw_multi {
-            let (_, full, clean_rel) = core.mounts.resolve_for_user(&req.mount, p, &user.root_dir, user.readonly, user.can_access_hidden())?;
+            let (m, full, clean_rel) = core.mounts.resolve_for_user(&req.mount, p, &user.root_dir, user.readonly, user.can_access_hidden())?;
+            if resolved_name.is_empty() {
+                resolved_name = m.name;
+            }
             if !user.can_access_hidden() && korafs_core::sandbox::has_hidden_segment(&clean_rel) {
                 return Err(AppError::Forbidden("无权访问隐藏文件".into()));
             }
@@ -155,10 +169,10 @@ pub async fn create_share(
         let encoded = encode_multi_paths(&clean_rels);
         let decoded = decode_multi_paths(&encoded).unwrap_or(clean_rels);
         let fname = multi_share_filename(&decoded);
-        (encoded, true, fname)
+        (resolved_name, encoded, true, fname)
     } else {
         let target_path = raw_multi.first().map(|s| s.as_str()).unwrap_or(req.path.as_str());
-        let (_, full, clean_rel) = core.mounts.resolve_for_user(&req.mount, target_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+        let (m, full, clean_rel) = core.mounts.resolve_for_user(&req.mount, target_path, &user.root_dir, user.readonly, user.can_access_hidden())?;
         if !user.can_access_hidden() && korafs_core::sandbox::has_hidden_segment(&clean_rel) {
             return Err(AppError::Forbidden("无权访问隐藏文件".into()));
         }
@@ -172,17 +186,18 @@ pub async fn create_share(
             .filter(|s| !s.is_empty())
             .unwrap_or(if is_dir { "archive" } else { "file" });
         let fname = if is_dir { format!("{base_name}.zip") } else { base_name.to_string() };
-        (clean_rel, is_dir, fname)
+        (m.name, clean_rel, is_dir, fname)
     };
 
     let now = chrono::Utc::now().timestamp();
     let eff_hours = req.ttl_hours.or_else(|| req.ttl_days.map(|d| d * 24));
     let exp = eff_hours.filter(|&h| h > 0).map(|h| now + h * 3600).unwrap_or(0);
     let exp_opt = if exp > 0 { Some(exp) } else { None };
+    // 严格持久化已解析的规范挂载名（严禁原样落库客户端传入的 req.mount，防止 "dir:" 前缀注入）
     let stored_mount = if !user.root_dir.trim().is_empty() {
         format!("dir:{}", user.root_dir.trim())
     } else {
-        req.mount.clone()
+        resolved_mount_name
     };
 
     // 先清理过期分享，再查询同一账号对同一路径（或同一多选集合）是否已存在分享：存在则静默复用并刷新有效期
@@ -254,22 +269,39 @@ pub async fn purge_shares_for_path(db: &sqlx::SqlitePool, mount: &str, rel_path:
             .await;
         return;
     }
-    let child_prefix = format!("{clean}/%");
-    let _ = sqlx::query(
-        "DELETE FROM shares
+    let escaped_clean = clean
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let child_prefix = format!("{escaped_clean}/%");
+    let exact_child = format!("{clean}/");
+    if let Ok(cand_rows) = sqlx::query(
+        "SELECT token, rel_path FROM shares
          WHERE (mount = ?1 OR mount = ?2)
            AND (
              rel_path = ?3
-             OR rel_path LIKE ?4
-             OR (rel_path != '' AND (?3 LIKE (rel_path || '/%')))
+             OR rel_path LIKE ?4 ESCAPE '\\'
+             OR (rel_path != '' AND instr(?3, rel_path || '/') = 1)
            )",
     )
     .bind(mount)
     .bind(&stored_mount)
     .bind(clean)
     .bind(&child_prefix)
-    .execute(db)
-    .await;
+    .fetch_all(db)
+    .await
+    {
+        for r in cand_rows {
+            let tok: String = r.get("token");
+            let rp: String = r.get("rel_path");
+            if rp == clean || rp.starts_with(&exact_child) || (!rp.is_empty() && clean.starts_with(&format!("{rp}/"))) {
+                let _ = sqlx::query("DELETE FROM shares WHERE token = ?1")
+                    .bind(&tok)
+                    .execute(db)
+                    .await;
+            }
+        }
+    }
 
     if let Ok(multi_rows) = sqlx::query(
         "SELECT token, rel_path FROM shares WHERE (mount = ?1 OR mount = ?2) AND rel_path LIKE '::multi::%'",
@@ -554,11 +586,12 @@ pub struct ShareQuery {
 pub async fn download_shared(
     method: Method,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     Path((token, slug_name)): Path<(String, String)>,
     Query(q): Query<ShareQuery>,
 ) -> Result<Response, AppError> {
-    check_link_rate_limit(&core, &headers)?;
+    check_link_rate_limit(&core, &headers, peer.as_ref().map(|e| &e.0))?;
     if !verify_share(&token, q.exp, &q.sign, &core.config.auth.share_hmac_secret) {
         return Err(AppError::Forbidden("分享链接无效或已过期".into()));
     }
@@ -590,8 +623,13 @@ pub async fn download_shared(
 
     if method == Method::GET {
         let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        if (range_hdr.is_empty() || range_hdr.starts_with("bytes=0-")) && range_hdr != "bytes=0-0" {
-            let ip = extract_client_ip(&headers);
+        // 仅忽略纯探测性质的 1 字节 Range=bytes=0-0；任意实质下载请求（含 bytes=1- 等分段续传）均受 60s IP 去重保护并计入次数
+        if range_hdr.trim() != "bytes=0-0" {
+            let ip = extract_client_ip_with_peer(
+                &headers,
+                peer.as_ref().map(|p| p.0.peer_ip),
+                &core.config.server.trusted_proxies,
+            );
             let key = (token.clone(), ip);
             if core.dl_dedup.len() > 2048 {
                 core.dl_dedup.retain(|_, last| now - *last <= 60);
@@ -718,8 +756,26 @@ fn stream_zip_plan(
     headers: &HeaderMap,
 ) -> Result<Response, AppError> {
     let total_zip = plan.total_size;
-    let (start, end, is_partial) = parse_byte_range(headers, total_zip);
-    let content_len = if total_zip == 0 { 0 } else { end - start + 1 };
+    let (mut start, mut end, mut is_partial) = parse_byte_range(headers, total_zip);
+    if total_zip > 0 && (start >= total_zip || start > end) {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{total_zip}"))
+            .body(Body::empty())
+            .map_err(|e| AppError::Internal(e.to_string()));
+    }
+    // 防止超大流式 ZIP 被极小尾部 Range（如 bytes=-1024）放大为全盘 CRC32 重算 DoS：按 RFC 9110 回退完整 200 流
+    if is_partial
+        && total_zip > 512 * 1024 * 1024
+        && start > 0
+        && end >= plan.cd_offset
+        && end.saturating_sub(start) < 64 * 1024
+    {
+        start = 0;
+        end = total_zip.saturating_sub(1);
+        is_partial = false;
+    }
+    let content_len = if total_zip == 0 { 0 } else { end.saturating_sub(start) + 1 };
 
     let mut builder = Response::builder()
         .status(if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
@@ -766,7 +822,7 @@ pub async fn create_direct_ticket(
     State(core): State<CoreState>,
     Json(req): Json<DirectTicketReq>,
 ) -> Result<Json<DirectTicketResp>, AppError> {
-    let (_, full, clean_rel) = core.mounts.resolve_for_user(&req.mount, &req.path, &user.root_dir, user.readonly, user.can_access_hidden())?;
+    let (mount, full, clean_rel) = core.mounts.resolve_for_user(&req.mount, &req.path, &user.root_dir, user.readonly, user.can_access_hidden())?;
     if !user.can_access_hidden() && korafs_core::sandbox::has_hidden_segment(&clean_rel) {
         return Err(AppError::Forbidden("无权访问隐藏文件".into()));
     }
@@ -782,7 +838,7 @@ pub async fn create_direct_ticket(
          VALUES (?1,?2,?3,?4,?5,NULL,?5,?6)",
     )
     .bind(&ticket)
-    .bind(&req.mount)
+    .bind(&mount.name)
     .bind(&clean_rel)
     .bind(user.root_dir.trim())
     .bind(now)
@@ -828,17 +884,18 @@ async fn stream_dir_as_zip_response(
 pub async fn download_direct_ticket(
     method: Method,
     headers: HeaderMap,
+    peer: Option<Extension<RequestPeerInfo>>,
     State(core): State<CoreState>,
     Path((ticket, _slug)): Path<(String, String)>,
     Query(q): Query<DirectDownloadQuery>,
 ) -> Result<Response, AppError> {
-    check_link_rate_limit(&core, &headers)?;
+    check_link_rate_limit(&core, &headers, peer.as_ref().map(|e| &e.0))?;
     if !verify_share(&format!("dl:{ticket}"), 0, &q.sign, &core.config.auth.share_hmac_secret) {
         return Err(AppError::Forbidden("下载链接签名无效".into()));
     }
 
     let row = sqlx::query(
-        "SELECT mount, rel_path, user_root, last_active_at, created_by FROM direct_tickets WHERE ticket = ?1",
+        "SELECT mount, rel_path, user_root, created_at, first_access_at, last_active_at, created_by FROM direct_tickets WHERE ticket = ?1",
     )
     .bind(&ticket)
     .fetch_optional(&core.db)
@@ -846,9 +903,11 @@ pub async fn download_direct_ticket(
     .ok_or_else(|| AppError::NotFound("直链已过期，请重新点击下载".into()))?;
 
     let now = chrono::Utc::now().timestamp();
+    let created_at: i64 = row.get("created_at");
+    let first_access_at: Option<i64> = row.get("first_access_at");
     let last_active: i64 = row.get("last_active_at");
-    // 2 小时滑动有效期，完全兼容 IDM / 迅雷 / Motrix 多线程接管与断点续传
-    if now - last_active > 7200 {
+    // 首次未启动超过 10 分钟或活跃后闲置超过 2 小时自动销毁（兼容 IDM / 迅雷 / Motrix 多线程接管与断点续传）
+    if (first_access_at.is_none() && now - created_at > 600) || now - last_active > 7200 {
         let _ = sqlx::query("DELETE FROM direct_tickets WHERE ticket = ?1").bind(&ticket).execute(&core.db).await;
         return Err(AppError::Forbidden("下载直链已过期，请重新点击下载".into()));
     }
@@ -875,10 +934,17 @@ pub async fn download_direct_ticket(
 
     let file_size = meta.len();
     let (start, end, is_partial) = parse_byte_range(&headers, file_size);
+    if file_size > 0 && (start >= file_size || start > end) {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+            .body(Body::empty())
+            .map_err(|e| AppError::Internal(e.to_string()));
+    }
     let filename = full.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     let mime = mime_guess::from_path(filename).first_or_octet_stream().to_string();
     let disposition = build_content_disposition(filename, true);
-    let content_len = if file_size == 0 { 0 } else { end - start + 1 };
+    let content_len = if file_size == 0 { 0 } else { end.saturating_sub(start) + 1 };
 
     let mut builder = Response::builder()
         .status(if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })

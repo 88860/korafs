@@ -133,16 +133,26 @@ pub async fn to_webvtt(ffmpeg_bin: &str, content: &str, ext: &str) -> String {
     }
     if (lower == "ass" || lower == "ssa")
         && let Ok(mut child) = Command::new(ffmpeg_bin)
+            .kill_on_drop(true)
             .args(["-v", "error", "-f", "ass", "-i", "pipe:0", "-f", "webvtt", "pipe:1"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
     {
+        // 并发写入 stdin 与读取 stdout，彻底避免 >64KB 字幕触发 OS 管道缓冲区永久死锁
+        let stdin_payload = content.as_bytes().to_vec();
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(content.as_bytes()).await;
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&stdin_payload).await;
+                let _ = stdin.shutdown().await;
+            });
         }
-        if let Ok(out) = child.wait_with_output().await
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            child.wait_with_output(),
+        )
+        .await
             && out.status.success()
             && !out.stdout.is_empty()
         {

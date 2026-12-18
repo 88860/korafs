@@ -48,6 +48,10 @@ impl MountTable {
         if let Some(m) = guard.mounts.get(name) {
             return Ok(m.clone());
         }
+        // 严禁把包含 "dir:" / 路径分隔符的伪造挂载名静默回退到主目录
+        if name.starts_with("dir:") || name.contains(':') || name.contains('/') || name.contains('\\') {
+            return Err(AppError::NotFound(format!("Mount '{name}' not found")));
+        }
         // 单根目录部署或前端传入默认别名时自动映射到主目录
         let allow_fallback = name.is_empty() || name == "root" || name == "default" || guard.ordered.len() == 1;
         if allow_fallback
@@ -67,11 +71,28 @@ impl MountTable {
         allow_hidden: bool,
     ) -> Result<(MountConfig, PathBuf, String), AppError> {
         let mut mount = if !user_root_dir.trim().is_empty() {
+            let root_path = PathBuf::from(user_root_dir.trim());
+            let canon_user_root = root_path.canonicalize().unwrap_or_else(|_| root_path.clone());
+            // 若隔离目录位于某个只读挂载之下，强制继承只读属性，防止越权写入
+            let parent_readonly = {
+                let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+                guard.ordered.iter().any(|m| {
+                    if !m.readonly {
+                        return false;
+                    }
+                    let m_canon = m.path.canonicalize().unwrap_or_else(|_| m.path.clone());
+                    canon_user_root.starts_with(&m_canon)
+                })
+            };
             MountConfig {
-                name: if mount_name.is_empty() { "root".into() } else { mount_name.to_string() },
-                path: PathBuf::from(user_root_dir.trim()),
+                name: if mount_name.is_empty() || mount_name.starts_with("dir:") {
+                    "root".into()
+                } else {
+                    mount_name.to_string()
+                },
+                path: root_path,
                 nginx_internal_prefix: "/_internal/root".into(),
-                readonly: user_readonly,
+                readonly: user_readonly || parent_readonly,
             }
         } else {
             self.get(mount_name)?
@@ -84,37 +105,63 @@ impl MountTable {
             return Err(AppError::Forbidden("Hidden items access denied".into()));
         }
         let canon_root = mount.path.canonicalize().unwrap_or_else(|_| mount.path.clone());
-        let full = mount.path.join(&cleaned);
-        if full.exists() {
-            let canon_full = full.canonicalize()?;
-            if !canon_full.starts_with(&canon_root) {
-                return Err(AppError::Forbidden("Access denied".into()));
-            }
-            return Ok((mount, canon_full, cleaned));
+        if cleaned.is_empty() {
+            return Ok((mount, canon_root, cleaned));
         }
 
-        // 目标尚不存在时，逐级回溯最近已存在的祖先目录并执行 canonicalize()，彻底封死软链接逃逸
-        let mut cursor = full.as_path();
-        let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
-        while !cursor.exists() {
-            if let Some(name) = cursor.file_name() {
-                tail_parts.push(name.to_os_string());
+        // 逐级通过 symlink_metadata 校验每一段：彻底封堵悬空软链写入逃逸与仓内软链绕过隐藏/禁止目录拦截
+        let segments: Vec<&str> = cleaned.split('/').collect();
+        let mut cur = canon_root.clone();
+        for (i, seg) in segments.iter().enumerate() {
+            let next = cur.join(seg);
+            match std::fs::symlink_metadata(&next) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target_canon = next
+                        .canonicalize()
+                        .map_err(|_| AppError::Forbidden("Access denied".into()))?;
+                    verify_canonical_inside(&target_canon, &canon_root, allow_hidden)?;
+                    cur = target_canon;
+                }
+                Ok(_) => {
+                    cur = next;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    for rem in &segments[i..] {
+                        cur.push(rem);
+                    }
+                    break;
+                }
+                Err(e) => return Err(e.into()),
             }
-            let Some(parent) = cursor.parent() else {
-                return Err(AppError::Forbidden("Access denied".into()));
-            };
-            cursor = parent;
         }
-        let canon_ancestor = cursor.canonicalize()?;
-        if !canon_ancestor.starts_with(&canon_root) {
+
+        if let Ok(canon_full) = cur.canonicalize() {
+            verify_canonical_inside(&canon_full, &canon_root, allow_hidden)?;
+            return Ok((mount, canon_full, cleaned));
+        }
+        if !cur.starts_with(&canon_root) {
             return Err(AppError::Forbidden("Access denied".into()));
         }
-        let mut rebuilt = canon_ancestor;
-        for seg in tail_parts.into_iter().rev() {
-            rebuilt.push(seg);
-        }
-        Ok((mount, rebuilt, cleaned))
+        Ok((mount, cur, cleaned))
     }
+}
+
+fn verify_canonical_inside(canon_full: &Path, canon_root: &Path, allow_hidden: bool) -> Result<(), AppError> {
+    let rel_real = canon_full
+        .strip_prefix(canon_root)
+        .map_err(|_| AppError::Forbidden("Access denied".into()))?;
+    for comp in rel_real.components() {
+        if let Component::Normal(s) = comp {
+            let seg = s.to_string_lossy();
+            if is_forbidden_segment(&seg) {
+                return Err(AppError::Forbidden("Access denied".into()));
+            }
+            if !allow_hidden && seg.starts_with('.') {
+                return Err(AppError::Forbidden("Hidden items access denied".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn has_hidden_segment(rel: &str) -> bool {
@@ -252,6 +299,41 @@ mod tests {
         assert!(tbl.resolve_for_user("root", ".secret_dir/inside.txt", &alice_str, true, false).is_err());
         assert!(tbl.resolve_for_user("root", ".secret_file", &alice_str, false, true).is_ok());
         assert!(tbl.resolve_for_user("root", ".secret_dir/inside.txt", &alice_str, false, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_blocks_dangling_symlink_hidden_symlink_and_dir_prefix() {
+        let base = mk_temp_root("dangling");
+        let alice = base.join("alice");
+        std::fs::write(alice.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(alice.join(".hidden.txt"), "H").unwrap();
+        std::os::unix::fs::symlink(base.join("does_not_exist_outside.txt"), alice.join("dangling_out.txt")).unwrap();
+        std::os::unix::fs::symlink(alice.join(".env"), alice.join("public_env_link")).unwrap();
+        std::os::unix::fs::symlink(alice.join(".hidden.txt"), alice.join("public_hidden_link")).unwrap();
+
+        let tbl = MountTable::from_config(&[MountConfig {
+            name: "root".into(),
+            path: base.clone(),
+            nginx_internal_prefix: "/_internal/root".into(),
+            readonly: true,
+        }]);
+        let alice_str = alice.to_string_lossy().to_string();
+
+        // Reject forged dir: mount names even on single-mount deployments
+        assert!(tbl.get("dir:/etc").is_err());
+        // Reject dangling symlink pointing outside sandbox
+        assert!(tbl.resolve_for_user("root", "dangling_out.txt", &alice_str, false, true).is_err());
+        // Reject intra-root symlink pointing to forbidden .env
+        assert!(tbl.resolve_for_user("root", "public_env_link", &alice_str, false, true).is_err());
+        // Reject intra-root symlink pointing to hidden file when allow_hidden=false
+        assert!(tbl.resolve_for_user("root", "public_hidden_link", &alice_str, false, false).is_err());
+        assert!(tbl.resolve_for_user("root", "public_hidden_link", &alice_str, false, true).is_ok());
+        // Scoped user under readonly mount inherits readonly=true
+        let (m, _, _) = tbl.resolve_for_user("root", "ok.txt", &alice_str, false, false).unwrap();
+        assert!(m.readonly);
 
         let _ = std::fs::remove_dir_all(&base);
     }

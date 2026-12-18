@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 pub struct HlsSession {
     pub id: String,
     pub user_id: i64,
+    pub dir: std::path::PathBuf,
     pub child: Mutex<Child>,
     pub last_heartbeat: Mutex<i64>,
 }
@@ -35,6 +36,7 @@ impl HlsManager {
     pub fn new(config: MediaConfig) -> Self {
         let _ = std::fs::remove_dir_all(&config.hls_tmp_dir);
         let _ = std::fs::create_dir_all(&config.hls_tmp_dir);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("korafs_hls"));
         Self { config, sessions: DashMap::new() }
     }
 
@@ -45,7 +47,7 @@ impl HlsManager {
                 let mut child = sess.child.lock().await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                let _ = tokio::fs::remove_dir_all(self.config.hls_tmp_dir.join(&sess.id)).await;
+                let _ = tokio::fs::remove_dir_all(&sess.dir).await;
             }
         }
     }
@@ -72,7 +74,7 @@ pub fn spawn_reaper(hls: Arc<HlsManager>) {
                     let mut child = sess.child.lock().await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    let _ = tokio::fs::remove_dir_all(hls.config.hls_tmp_dir.join(&id)).await;
+                    let _ = tokio::fs::remove_dir_all(&sess.dir).await;
                     tracing::info!("Reaped idle HLS session {}", id);
                 }
             }
@@ -124,7 +126,12 @@ pub async fn scan_external_subtitles(full: &StdPath, clean_rel: &str) -> Vec<Loc
             while let Ok(Some(ent)) = rd.next_entry().await {
                 let fname = ent.file_name().to_string_lossy().into_owned();
                 let lower = fname.to_lowercase();
-                if lower.starts_with(&stem) {
+                let stem_matched = !stem.is_empty()
+                    && lower
+                        .strip_prefix(&stem)
+                        .and_then(|rest| rest.chars().next())
+                        .is_some_and(|ch| matches!(ch, '.' | '-' | '_' | ' ' | '[' | '('));
+                if stem_matched {
                     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
                     if matches!(ext, "srt" | "ass" | "ssa" | "vtt") {
                         let sub_rel = if rel_dir.is_empty() {
@@ -379,6 +386,22 @@ pub async fn start_hls(
         out_dir = base_tmp.join(&session_id);
         tokio::fs::create_dir_all(&out_dir).await?;
     }
+    struct HlsDirCleanupGuard {
+        dir: std::path::PathBuf,
+        armed: bool,
+    }
+    impl Drop for HlsDirCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let d = self.dir.clone();
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+    let mut dir_guard = HlsDirCleanupGuard {
+        dir: out_dir.clone(),
+        armed: true,
+    };
     let playlist = out_dir.join("index.m3u8");
 
     // 构造无缝降级链路：视频直出重封装(Remux) -> 硬解+硬编 -> 软解+硬编(兼容 10bit/AV1/VC-1/RMVB 等) -> 多核软编 libx264
@@ -429,11 +452,13 @@ pub async fn start_hls(
             &req,
             att,
         );
+        cmd.kill_on_drop(true);
         cmd.stderr(std::process::Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| AppError::Internal(e.to_string()))?;
         let wait_ticks = if pipe.is_none() { 220 } else { 150 };
         let ready = wait_first_hls_segment(&mut child, &playlist, wait_ticks).await;
-        if ready || idx + 1 == attempts.len() {
+        let still_alive = ready || matches!(child.try_wait(), Ok(None));
+        if ready || (idx + 1 == attempts.len() && still_alive) {
             // 排空 stderr 避免长时转码写满管道缓冲区阻塞 ffmpeg
             if let Some(mut err_pipe) = child.stderr.take() {
                 tokio::spawn(async move {
@@ -465,7 +490,7 @@ pub async fn start_hls(
         );
     }
 
-    let child = active_child.ok_or_else(|| AppError::Internal("无法启动视频转码会话".into()))?;
+    let child = active_child.ok_or_else(|| AppError::Internal("视频转码启动失败，不支持该编码格式或文件已损坏".into()))?;
 
     const MAX_HLS_SESSIONS: usize = 4;
     while hls.sessions.len() >= MAX_HLS_SESSIONS {
@@ -474,14 +499,14 @@ pub async fn start_hls(
             let hb = *entry.value().last_heartbeat.lock().await;
             if oldest.as_ref().is_none_or(|(_, t)| hb < *t) {
                 oldest = Some((entry.key().clone(), hb));
-               };
+            }
         }
         if let Some((evict_id, _)) = oldest {
             if let Some((_, sess)) = hls.sessions.remove(&evict_id) {
                 let mut c = sess.child.lock().await;
                 let _ = c.kill().await;
                 let _ = c.wait().await;
-                let _ = tokio::fs::remove_dir_all(hls.config.hls_tmp_dir.join(&evict_id)).await;
+                let _ = tokio::fs::remove_dir_all(&sess.dir).await;
                 tracing::info!("Evicted oldest HLS session {} due to concurrency cap", evict_id);
             }
         } else {
@@ -494,10 +519,12 @@ pub async fn start_hls(
         HlsSession {
             id: session_id.clone(),
             user_id: user.user_id,
+            dir: out_dir,
             child: Mutex::new(child),
             last_heartbeat: Mutex::new(chrono::Utc::now().timestamp()),
         },
     );
+    dir_guard.armed = false;
 
     Ok(Json(serde_json::json!({
         "session_id": session_id,
@@ -536,7 +563,7 @@ pub async fn stop_hls(
         let mut child = sess.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
-        let _ = tokio::fs::remove_dir_all(hls.config.hls_tmp_dir.join(&id)).await;
+        let _ = tokio::fs::remove_dir_all(&sess.dir).await;
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -556,7 +583,7 @@ pub async fn serve_hls_file(
     {
         return Err(AppError::Forbidden("非法路径".into()));
     }
-    {
+    let sess_dir = {
         let sess = hls
             .sessions
             .get(&id)
@@ -565,22 +592,29 @@ pub async fn serve_hls_file(
             return Err(AppError::Forbidden("无权访问他人的播放会话".into()));
         }
         *sess.last_heartbeat.lock().await = chrono::Utc::now().timestamp();
-    }
-    if core.config.server.use_x_accel {
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("X-Accel-Redirect", format!("/_internal/hls/{id}/{file}"))
-            .header("X-Accel-Buffering", "no")
-            .body(Body::empty())
-            .unwrap());
-    }
-    let primary_full = hls.config.hls_tmp_dir.join(&id).join(&file);
-    let fallback_full = std::env::temp_dir().join("korafs_hls").join(&id).join(&file);
-    let full = if primary_full.exists() || !fallback_full.parent().is_some_and(|p| p.exists()) {
-        primary_full
-    } else {
-        fallback_full
+        sess.dir.clone()
     };
+    let full = sess_dir.join(&file);
+    let can_x_accel = core.config.server.use_x_accel && sess_dir.starts_with(&hls.config.hls_tmp_dir);
+    if can_x_accel {
+        if !full.exists() && hls.sessions.contains_key(&id) {
+            for _ in 0..420 {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                if full.exists() || !hls.sessions.contains_key(&id) {
+                    break;
+                }
+            }
+        }
+        if full.exists() {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("X-Accel-Redirect", format!("/_internal/hls/{id}/{file}"))
+                .header("X-Accel-Buffering", "no")
+                .body(Body::empty())
+                .unwrap());
+        }
+        return Err(AppError::NotFound("视频分片尚未就绪或会话已结束".into()));
+    }
     let mut bytes = tokio::fs::read(&full).await;
     if bytes.is_err() && hls.sessions.contains_key(&id) {
         for _ in 0..420 {

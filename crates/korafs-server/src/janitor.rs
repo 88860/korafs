@@ -18,9 +18,9 @@ pub fn spawn_janitor(
                 .execute(&core.db)
                 .await;
 
-            // 2. 清理 24 小时无连接或超过 2 分钟未启动的直接下载 Ticket
+            // 2. 清理 24 小时无连接或超过 10 分钟未启动的直接下载 Ticket
             let _ = sqlx::query(
-                "DELETE FROM direct_tickets WHERE (?1 - last_active_at) > 86400 OR (first_access_at IS NULL AND (?1 - created_at) > 120)",
+                "DELETE FROM direct_tickets WHERE (?1 - last_active_at) > 86400 OR (first_access_at IS NULL AND (?1 - created_at) > 600)",
             )
             .bind(now)
             .execute(&core.db)
@@ -40,8 +40,24 @@ pub fn spawn_janitor(
                     .into_iter()
                     .collect();
 
-            for m in core.mounts.list_mounts() {
-                let up_root = m.path.join(".korafs_uploads");
+            let mut cleanup_roots: Vec<std::path::PathBuf> =
+                core.mounts.list_mounts().into_iter().map(|m| m.path).collect();
+            if let Ok(user_roots) = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT root_dir FROM users WHERE trim(root_dir) != ''",
+            )
+            .fetch_all(&core.db)
+            .await
+            {
+                for r in user_roots {
+                    let p = std::path::PathBuf::from(r.trim());
+                    if p.is_dir() && !cleanup_roots.iter().any(|x| x == &p) {
+                        cleanup_roots.push(p);
+                    }
+                }
+            }
+
+            for root in &cleanup_roots {
+                let up_root = root.join(".korafs_uploads");
                 if let Ok(mut rd) = tokio::fs::read_dir(&up_root).await {
                     while let Ok(Some(ent)) = rd.next_entry().await {
                         let id = ent.file_name().to_string_lossy().into_owned();
@@ -63,8 +79,7 @@ pub fn spawn_janitor(
             }
 
             // 4. 清理超过 1 小时的孤儿临时目录 (.korafs_tmp_* / .korafs_trash_*)
-            for m in core.mounts.list_mounts() {
-                let root = m.path;
+            for root in cleanup_roots {
                 let _ = tokio::task::spawn_blocking(move || {
                     korafs_fs::archive::remove_stale_tmp_artifacts(&root, 4, 3600);
                 })
@@ -92,19 +107,24 @@ pub fn spawn_janitor(
             // 7. 清理源文件已删除或无索引的孤立缩略图缓存
             korafs_core::db::sweep_orphan_thumbs(&core.db, &core.config.media.thumbs_dir).await;
 
-            // 8. 清理超过 2 小时的孤儿 HLS 转码临时目录（防止异常退出残留）
-            if let Ok(mut rd) = tokio::fs::read_dir(&core.config.media.hls_tmp_dir).await {
-                while let Ok(Some(ent)) = rd.next_entry().await {
-                    let stale = ent
-                        .metadata()
-                        .await
-                        .ok()
-                        .and_then(|md| md.modified().ok())
-                        .and_then(|mt| mt.elapsed().ok())
-                        .map(|el| el.as_secs() > 7200)
-                        .unwrap_or(false);
-                    if stale {
-                        let _ = tokio::fs::remove_dir_all(ent.path()).await;
+            // 8. 清理超过 2 小时的孤儿 HLS 转码临时目录（同时覆盖主目录与 /tmp/korafs_hls 回退目录）
+            for hls_base in [
+                core.config.media.hls_tmp_dir.clone(),
+                std::env::temp_dir().join("korafs_hls"),
+            ] {
+                if let Ok(mut rd) = tokio::fs::read_dir(&hls_base).await {
+                    while let Ok(Some(ent)) = rd.next_entry().await {
+                        let stale = ent
+                            .metadata()
+                            .await
+                            .ok()
+                            .and_then(|md| md.modified().ok())
+                            .and_then(|mt| mt.elapsed().ok())
+                            .map(|el| el.as_secs() > 7200)
+                            .unwrap_or(false);
+                        if stale {
+                            let _ = tokio::fs::remove_dir_all(ent.path()).await;
+                        }
                     }
                 }
             }

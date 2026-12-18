@@ -44,9 +44,15 @@
 
   async function handleLogout() {
     try { await api('/auth/logout', { method: 'POST' }); } catch {}
-    appStore.user = null;
-    appStore.clearAllPageCaches();
-    appStore.activeTab = 'files';
+    searchText = '';
+    searchHits = null;
+    clipboard = null;
+    selected = new Set();
+    selectMode = false;
+    playingPath = null;
+    archivePath = null;
+    diskInfo = null;
+    appStore.resetSession();
   }
   const canAccessHidden = $derived(isAdmin || (!isReadonly && Boolean(appStore.user?.allow_hidden)));
   const effectiveShowHidden = $derived(canAccessHidden && showHidden);
@@ -90,9 +96,10 @@
     placeholder: string;
     value: string;
     confirmText: string;
+    busy?: boolean;
     onConfirm: (val: string) => Promise<void> | void;
   } | null>(null);
-  let deleteModal = $state<{ paths: string[]; busy: boolean } | null>(null);
+  let deleteModal = $state<{ mount?: string; paths: string[]; busy: boolean } | null>(null);
   interface PropertiesData {
     kind: 'file' | 'dir' | 'multi';
     name?: string;
@@ -219,7 +226,7 @@
     ttlPreset: 1 | 7 | 30 | 0 | -1;
     customDays: number;
     loading: boolean;
-    results: Array<{ name: string; isDir: boolean; mime: string; size: number; url: string; expiresAt: number }>;
+    results: Array<{ token: string; name: string; isDir: boolean; mime: string; size: number; url: string; expiresAt: number }>;
     copiedKey: string | null;
   } | null>(null);
   let shareReqSeq = 0;
@@ -231,6 +238,7 @@
   type CompressLevel = 'fast' | 'normal' | 'max';
   const ARCHIVE_STRIP_RE = /\.(tar\.gz|tar\.bz2|tar\.xz|tgz|tbz2|txz|zip|7z|tar|wim|gz|bz2|xz)$/i;
   let compressModal = $state<{
+    mount: string;
     paths: string[];
     name: string;
     format: CompressFormat;
@@ -901,8 +909,18 @@
     }
   }
 
-  function stageClipboard(mode: 'copy' | 'move', paths: string[]) {
-    clipboard = { mode, mount: appStore.currentMount, paths };
+  function resolveMountForPath(path: string, explicitMount?: string): string {
+    if (explicitMount) return explicitMount;
+    if (searchHits !== null) {
+      const hit = searchHits.find((e) => e.path === path);
+      if (hit?.mount) return hit.mount;
+    }
+    return appStore.currentMount;
+  }
+
+  function stageClipboard(mode: 'copy' | 'move', paths: string[], explicitMount?: string) {
+    const mount = paths.length > 0 ? resolveMountForPath(paths[0], explicitMount) : (explicitMount || appStore.currentMount);
+    clipboard = { mode, mount, paths };
     exitSelectMode();
     closePopovers();
   }
@@ -1001,11 +1019,17 @@
 
     try {
       let targetEntries: FileEntry[];
-      if (dstMount === appStore.currentMount && targetDir === appStore.currentPath && searchHits === null) {
+      if (
+        dstMount === appStore.currentMount &&
+        targetDir === appStore.currentPath &&
+        searchHits === null &&
+        (!canAccessHidden || effectiveShowHidden)
+      ) {
         targetEntries = appStore.entries;
       } else {
+        const hiddenQs = canAccessHidden ? '&show_hidden=1' : '';
         targetEntries = await api<FileEntry[]>(
-          `/fs/list?mount=${encodeURIComponent(dstMount)}&path=${encodeURIComponent(targetDir)}`,
+          `/fs/list?mount=${encodeURIComponent(dstMount)}&path=${encodeURIComponent(targetDir)}${hiddenQs}`,
         );
       }
       const existingNames = new Set(targetEntries.map((e) => e.name));
@@ -1061,9 +1085,9 @@
     }
   }
 
-  function askDelete(paths: string[]) {
+  function askDelete(paths: string[], explicitMount?: string) {
     closePopovers();
-    deleteModal = { paths, busy: false };
+    deleteModal = { mount: explicitMount, paths, busy: false };
   }
 
   async function confirmDelete() {
@@ -1071,17 +1095,30 @@
     deleteModal.busy = true;
     try {
       const paths = [...deleteModal.paths];
-      const delRes = await api<{ ok: boolean; task_id?: string }>('/fs/delete-batch', {
-        method: 'POST',
-        body: JSON.stringify({ mount: appStore.currentMount, paths }),
-      });
-      const delSet = new Set(paths);
-      appStore.entries = appStore.entries.filter((e) => !delSet.has(e.path));
-      evictThumbCache(appStore.currentMount, paths);
+      const byMount = new Map<string, string[]>();
+      for (const p of paths) {
+        const m = resolveMountForPath(p, deleteModal.mount);
+        const list = byMount.get(m) ?? [];
+        list.push(p);
+        byMount.set(m, list);
+      }
+      const taskIds: string[] = [];
+      for (const [m, group] of byMount) {
+        const delRes = await api<{ ok: boolean; task_id?: string }>('/fs/delete-batch', {
+          method: 'POST',
+          body: JSON.stringify({ mount: m, paths: group }),
+        });
+        if (delRes?.task_id) taskIds.push(delRes.task_id);
+        if (m === appStore.currentMount) {
+          const delSet = new Set(group);
+          appStore.entries = appStore.entries.filter((e) => !delSet.has(e.path));
+        }
+        evictThumbCache(m, group);
+      }
       deleteModal = null;
       exitSelectMode();
-      if (delRes?.task_id) {
-        taskStore.trackSessionTask(delRes.task_id);
+      if (taskIds.length > 0) {
+        for (const tid of taskIds) taskStore.trackSessionTask(tid);
         void Promise.allSettled([refreshCurrent(), taskStore.sync(), refreshDiskUsage()]);
       } else {
         showNotice(appStore.t('fs.deleted'));
@@ -1093,14 +1130,16 @@
     }
   }
 
-  function batchCompress(paths: string[]) {
+  function batchCompress(paths: string[], explicitMount?: string) {
     closePopovers();
+    const mount = paths.length > 0 ? resolveMountForPath(paths[0], explicitMount) : (explicitMount || appStore.currentMount);
     const baseName = paths.length === 1 ? (paths[0].split('/').pop() || 'archive') : 'archive';
     const singleEntry = paths.length === 1
       ? sortedEntries.find((ent) => ent.path === paths[0]) || appStore.entries.find((ent) => ent.path === paths[0])
       : null;
     const singleFile = Boolean(singleEntry && !singleEntry.is_dir);
     compressModal = {
+      mount,
       paths,
       name: `${baseName}.zip`,
       format: 'zip',
@@ -1122,15 +1161,16 @@
     }
     compressModal = { ...compressModal, busy: true };
     try {
-      const output_path = appStore.currentPath ? `${appStore.currentPath}/${outName}` : outName;
-      const { paths, format, level, password } = compressModal;
+      const { mount, paths, format, level, password } = compressModal;
+      const outDir = searchHits !== null ? parentDirOf(paths[0] || '') : appStore.currentPath;
+      const output_path = outDir ? `${outDir}/${outName}` : outName;
       const canEncrypt = format === 'zip' || format === '7z';
       compressModal = null;
       exitSelectMode();
       const res = await api<{ task_id: string }>('/fs/archive/compress', {
         method: 'POST',
         body: JSON.stringify({
-          mount: appStore.currentMount,
+          mount,
           sources: paths,
           output_path,
           format,
@@ -1318,6 +1358,7 @@
   async function refreshShareModalLinks() {
     if (!shareModal) return;
     const reqId = ++shareReqSeq;
+    const prevTokens = shareModal.results.map((r) => r.token).filter(Boolean);
     shareModal.loading = true;
     shareModal.copiedKey = null;
     const ttlDays =
@@ -1326,7 +1367,7 @@
         : shareModal.ttlPreset;
     const ttlHours = ttlDays > 0 ? ttlDays * 24 : 0;
     const items = shareModal.items;
-    const results: Array<{ name: string; isDir: boolean; mime: string; size: number; url: string; expiresAt: number }> = [];
+    const results: Array<{ token: string; name: string; isDir: boolean; mime: string; size: number; url: string; expiresAt: number }> = [];
 
     // 按挂载点分组：同挂载点多文件/文件夹自动合并为单个流式 ZIP 压缩包分享链接
     const groups = new Map<string, typeof items>();
@@ -1345,10 +1386,19 @@
         method: 'POST',
         body: JSON.stringify(payload),
       }).catch(() => null);
-      if (reqId !== shareReqSeq || !shareModal) return;
+      if (reqId !== shareReqSeq || !shareModal) {
+        if (res?.token) {
+          void api(`/shares/${encodeURIComponent(res.token)}`, { method: 'DELETE' }).catch(() => {});
+        }
+        for (const r of results) {
+          if (r.token) void api(`/shares/${encodeURIComponent(r.token)}`, { method: 'DELETE' }).catch(() => {});
+        }
+        return;
+      }
       if (res) {
         const isMulti = group.length >= 2;
         results.push({
+          token: res.token || '',
           name: res.filename || (isMulti ? `${group[0].name}.zip` : group[0].name),
           isDir: isMulti ? true : Boolean(res.is_dir ?? group[0].isDir),
           mime: isMulti ? 'application/zip' : group[0].mime,
@@ -1358,7 +1408,12 @@
         });
       }
     }
-    if (reqId !== shareReqSeq || !shareModal) return;
+    if (reqId !== shareReqSeq || !shareModal) {
+      for (const r of results) {
+        if (r.token) void api(`/shares/${encodeURIComponent(r.token)}`, { method: 'DELETE' }).catch(() => {});
+      }
+      return;
+    }
     shareModal.loading = false;
     if (results.length === 0) {
       shareModal = null;
@@ -1366,6 +1421,14 @@
       return;
     }
     shareModal.results = results;
+    if (prevTokens.length > 0) {
+      const newTokens = new Set(results.map((r) => r.token));
+      for (const oldTok of prevTokens) {
+        if (oldTok && !newTokens.has(oldTok)) {
+          void api(`/shares/${encodeURIComponent(oldTok)}`, { method: 'DELETE' }).catch(() => {});
+        }
+      }
+    }
   }
 
   async function batchShare(paths: string[]) {
@@ -1434,8 +1497,9 @@
     };
   }
 
-  function renamePath(oldPath: string) {
+  function renamePath(oldPath: string, explicitMount?: string) {
     closePopovers();
+    const targetMount = resolveMountForPath(oldPath, explicitMount);
     const oldName = oldPath.split('/').pop() || '';
     inputModal = {
       title: appStore.t('common.rename'),
@@ -1447,8 +1511,8 @@
         if (!newName || newName === oldName) return;
         const dir = oldPath.includes('/') ? oldPath.slice(0, oldPath.lastIndexOf('/')) : '';
         const to = dir ? `${dir}/${newName}` : newName;
-        await api('/fs/rename', { method: 'POST', body: JSON.stringify({ mount: appStore.currentMount, from: oldPath, to }) });
-        evictThumbCache(appStore.currentMount, [oldPath, to]);
+        await api('/fs/rename', { method: 'POST', body: JSON.stringify({ mount: targetMount, from: oldPath, to }) });
+        evictThumbCache(targetMount, [oldPath, to]);
         exitSelectMode();
         await refreshCurrent();
       },
@@ -1518,13 +1582,19 @@
 
   async function submitInputModal(e: Event) {
     e.preventDefault();
-    if (!inputModal) return;
+    if (!inputModal || inputModal.busy) return;
     const modal = inputModal;
-    inputModal = null;
+    inputModal = { ...modal, busy: true };
     try {
       await modal.onConfirm(modal.value);
+      if (inputModal?.onConfirm === modal.onConfirm) {
+        inputModal = null;
+      }
     } catch (err: unknown) {
-      showNotice((err instanceof Error ? err.message : '') || appStore.t('common.actionFailed'), 'err');
+      if (inputModal?.onConfirm === modal.onConfirm) {
+        inputModal = { ...inputModal, busy: false };
+      }
+      showNotice(appStore.err(err) || appStore.t('common.actionFailed'), 'err');
     }
   }
 
@@ -1535,11 +1605,12 @@
     if (ctxMenu || appStore.activePopover !== 'none') { closePopovers(); return true; }
     if (playingPath) { playingPath = null; return true; }
     if (archivePath) { archivePath = null; return true; }
+    if (propsModal) { propsModal = null; return true; }
     if (shareModal) { shareModal = null; return true; }
     if (deleteModal && !deleteModal.busy) { deleteModal = null; return true; }
     if (conflictModal && !conflictModal.busy) { conflictModal = null; return true; }
     if (compressModal) { compressModal = null; return true; }
-    if (inputModal) { inputModal = null; return true; }
+    if (inputModal && !inputModal.busy) { inputModal = null; return true; }
     if (selectMode) { exitSelectMode(); return true; }
     if (searchText || searchHits !== null) { closeSearch(); return true; }
     if (appStore.currentPath) { goUp(); return true; }
@@ -1602,23 +1673,54 @@
     }
   }
 
+  let fsEventRetries = 0;
+
   function connectFsEvents() {
-    if (fsDestroyed || typeof EventSource === 'undefined') return;
+    if (fsDestroyed || !appStore.user || typeof EventSource === 'undefined') return;
     try { fsEventSource?.close(); } catch {}
     const es = new EventSource('/api/v1/fs/events', { withCredentials: true });
     fsEventSource = es;
+    es.onopen = () => {
+      fsEventRetries = 0;
+    };
     es.addEventListener('fs', (ev: MessageEvent) => {
+      fsEventRetries = 0;
       handleFsEventPayload(String(ev.data || ''));
     });
     es.onerror = () => {
       try { es.close(); } catch {}
       if (fsEventSource === es) fsEventSource = null;
-      if (!fsDestroyed) {
-        clearTimeout(fsEventReconnectTimer);
-        fsEventReconnectTimer = setTimeout(() => connectFsEvents(), 3000);
-      }
+      if (fsDestroyed || !appStore.user) return;
+      clearTimeout(fsEventReconnectTimer);
+      void fetch('/api/v1/auth/me', { credentials: 'include', cache: 'no-store' })
+        .then((res) => {
+          if (res.status === 401) {
+            appStore.resetSession();
+            return;
+          }
+          if (!fsDestroyed && appStore.user) {
+            const delay = Math.min(30_000, 3000 * 2 ** Math.min(fsEventRetries, 4));
+            fsEventRetries += 1;
+            fsEventReconnectTimer = setTimeout(() => connectFsEvents(), delay);
+          }
+        })
+        .catch(() => {
+          if (!fsDestroyed && appStore.user) {
+            const delay = Math.min(30_000, 3000 * 2 ** Math.min(fsEventRetries, 4));
+            fsEventRetries += 1;
+            fsEventReconnectTimer = setTimeout(() => connectFsEvents(), delay);
+          }
+        });
     };
   }
+
+  $effect(() => {
+    if (!appStore.user) {
+      clearTimeout(fsEventReconnectTimer);
+      try { fsEventSource?.close(); } catch {}
+      fsEventSource = null;
+    }
+  });
 
   function onDocVisibilityChange() {
     if (typeof document !== 'undefined' && document.visibilityState === 'visible' && appStore.activeTab === 'files') {
@@ -2262,7 +2364,7 @@
           ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path); }}
           ondragleave={(e) => { if (entry.is_dir) onDirDragLeave(e, entry.path); }}
           ondrop={(e) => { if (entry.is_dir) onDirDrop(e, entry.path); }}
-          class="k-cv-row k-tap group flex cursor-pointer items-center gap-3 px-3.5 py-2 transition md:grid md:grid-cols-[minmax(0,1fr)_150px_160px_96px] {isEntryHidden(entry) ? 'opacity-65' : ''} {dropHoverTarget === entry.path ? 'bg-[var(--accent-15)] ring-2 ring-inset ring-[var(--accent)]' : selected.has(entry.path) ? 'bg-[var(--accent-12)]' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}"
+          class="k-cv-row k-tap group flex cursor-pointer items-center gap-3 px-3.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_150px_160px_96px] {isEntryHidden(entry) ? 'opacity-65' : ''} {dropHoverTarget === entry.path ? 'bg-[var(--accent-15)] ring-2 ring-inset ring-[var(--accent)]' : selected.has(entry.path) ? 'bg-[var(--accent-12)]' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}"
           onclick={(e) => openEntry(entry, e)}
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openEntry(entry, e as unknown as MouseEvent); } }}
           onpointerdown={(e) => startLongPress(entry, e)}
@@ -2515,7 +2617,7 @@
         {#if ctxTargets.length === 1}
           <button
             class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
-            onclick={() => renamePath(ctxMenu!.entry.path)}
+            onclick={() => renamePath(ctxMenu!.entry.path, ctxMenu!.entry.mount)}
           >
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
             <span>{appStore.t('common.rename')}</span>
@@ -2523,21 +2625,21 @@
         {/if}
         <button
           class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
-          onclick={() => stageClipboard('copy', ctxTargets)}
+          onclick={() => stageClipboard('copy', ctxTargets, ctxMenu?.entry.mount)}
         >
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           <span>{appStore.t('common.copy')}</span>
         </button>
         <button
           class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
-          onclick={() => stageClipboard('move', ctxTargets)}
+          onclick={() => stageClipboard('move', ctxTargets, ctxMenu?.entry.mount)}
         >
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
           <span>{appStore.t('common.move')}</span>
         </button>
         <button
           class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-black/5 sm:py-2 dark:hover:bg-white/8"
-          onclick={() => batchCompress(ctxTargets)}
+          onclick={() => batchCompress(ctxTargets, ctxMenu?.entry.mount)}
         >
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>
           <span>{appStore.t('fs.compressZip')}</span>
@@ -2546,7 +2648,7 @@
       <div class="py-0.5">
         <button
           class="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-red-500 transition hover:bg-red-500/10 sm:py-2"
-          onclick={() => askDelete(ctxTargets)}
+          onclick={() => askDelete(ctxTargets, ctxMenu?.entry.mount)}
         >
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
           <span>{appStore.t('common.delete')}</span>
@@ -2673,7 +2775,7 @@
 
 <!-- 输入弹窗（防拖出误关） -->
 {#if inputModal}
-  <div use:backdropClose={() => (inputModal = null)} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+  <div use:backdropClose={() => { if (!inputModal?.busy) inputModal = null; }} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
     <form
       onsubmit={submitInputModal}
       class="glass-float k-anim-sheet w-full max-w-sm space-y-3.5 rounded-xl p-5 text-xs shadow-lg"
@@ -2682,8 +2784,9 @@
         <span class="text-[15px] font-semibold">{inputModal.title}</span>
         <button
           type="button"
+          disabled={inputModal.busy}
           onclick={() => (inputModal = null)}
-          class="k-tap flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/6 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15"
+          class="k-tap flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/6 hover:bg-black/10 disabled:opacity-40 dark:bg-white/10 dark:hover:bg-white/15"
           title={appStore.t('common.close')}
           aria-label={appStore.t('common.close')}
         >
@@ -2693,13 +2796,14 @@
       <!-- svelte-ignore a11y_autofocus -->
       <input
         autofocus
+        disabled={inputModal.busy}
         bind:value={inputModal.value}
         placeholder={inputModal.placeholder}
-        class="k-input w-full rounded-xl px-3 py-2 text-sm"
+        class="k-input w-full rounded-xl px-3 py-2 text-sm disabled:opacity-60"
       />
       <div class="flex justify-end gap-2">
-        <button type="button" onclick={() => (inputModal = null)} class="k-pill k-tap h-8 rounded-full px-4 opacity-70 hover:opacity-100">{appStore.t('common.cancel')}</button>
-        <button type="submit" class="k-pill k-tap h-8 rounded-full bg-[var(--accent)] px-4 font-medium text-white shadow">{inputModal.confirmText}</button>
+        <button type="button" disabled={inputModal.busy} onclick={() => (inputModal = null)} class="k-pill k-tap h-8 rounded-full px-4 opacity-70 hover:opacity-100 disabled:opacity-40">{appStore.t('common.cancel')}</button>
+        <button type="submit" disabled={inputModal.busy} class="k-pill k-tap h-8 rounded-full bg-[var(--accent)] px-4 font-medium text-white shadow disabled:opacity-50">{inputModal.confirmText}</button>
       </div>
     </form>
   </div>
@@ -2707,7 +2811,7 @@
 
 <!-- 文件 / 文件夹 / 多选属性弹窗（含隐藏开关，仅授权读写账号与管理员可见） -->
 {#if propsModal}
-  <div use:backdropClose={() => (propsModal = null)} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+  <div use:backdropClose={() => (propsModal = null)} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
     <div class="glass-float k-anim-sheet max-h-[88vh] w-full max-w-md space-y-4 overflow-y-auto rounded-xl p-5 text-xs shadow-lg">
       <div class="flex items-center justify-between gap-2">
         <span class="truncate text-[15px] font-semibold">{appStore.t('fs.properties')}</span>
@@ -3084,7 +3188,7 @@
 
 <!-- 删除确认弹窗 -->
 {#if deleteModal}
-  <div use:backdropClose={() => { if (!deleteModal?.busy) deleteModal = null; }} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+  <div use:backdropClose={() => { if (!deleteModal?.busy) deleteModal = null; }} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
     <div class="glass-float k-anim-sheet w-full max-w-sm space-y-3.5 rounded-xl p-5 text-xs shadow-lg">
       <div class="flex items-center justify-between gap-2">
         <span class="text-[15px] font-semibold">{appStore.t('fs.confirmDeleteTitle')}</span>
@@ -3119,7 +3223,7 @@
   {@const allUrls = results.map((r) => r.url)}
   {@const singleItem = shareModal.items.length === 1 ? shareModal.items[0] : null}
   {@const primaryExpiry = results[0]?.expiresAt ?? 0}
-  <div use:backdropClose={() => (shareModal = null)} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+  <div use:backdropClose={() => (shareModal = null)} class="k-anim-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
     <div class="glass-float k-anim-sheet max-h-[88vh] w-full max-w-[460px] space-y-5 overflow-y-auto rounded-[24px] p-5 shadow-2xl sm:p-6">
       <!-- 顶部：分享目标信息 -->
       <div class="flex items-center justify-between gap-3">
@@ -3226,7 +3330,7 @@
               readonly
               value={item.url}
               onclick={(e) => (e.currentTarget as HTMLInputElement).select()}
-              class="w-full min-w-0 bg-transparent font-mono text-[12px] outline-none selection:bg-[var(--accent-20)]"
+              class="w-full min-w-0 bg-transparent font-mono text-[12px] outline-none selection:bg-[var(--accent-25)]"
               aria-label={appStore.t('fs.shareLinkTitle')}
             />
           </div>
@@ -3330,7 +3434,7 @@
   <div
     use:portal
     use:backdropClose={() => { if (!compressModal?.busy) compressModal = null; }}
-    class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
+    class="k-anim-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
   >
     <form
       onsubmit={submitCompressModal}
@@ -3433,7 +3537,7 @@
   <div
     use:portal
     use:backdropClose={() => { if (!conflictModal?.busy) conflictModal = null; }}
-    class="k-anim-backdrop fixed inset-0 z-[70] flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
+    class="k-anim-backdrop fixed inset-0 z-[70] flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
   >
     <div class="glass-float k-anim-sheet w-full max-w-md space-y-3.5 rounded-t-3xl p-5 text-xs shadow-lg sm:rounded-xl">
       <div class="flex items-center justify-between gap-2">

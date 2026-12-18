@@ -542,7 +542,7 @@
   {#if appStore.taskSheetOpen}
     <div
       use:backdropClose={() => (appStore.taskSheetOpen = false)}
-      class="k-anim-backdrop fixed inset-0 z-[72] flex items-end justify-center bg-black/55 backdrop-blur-sm md:hidden"
+      class="k-anim-backdrop fixed inset-0 z-[72] flex items-end justify-center bg-black/55 md:hidden"
     >
       <div class="glass-float k-anim-sheet flex max-h-[72dvh] w-full flex-col overflow-hidden rounded-t-3xl pb-[env(safe-area-inset-bottom,0px)]">
         <div class="mx-auto mt-2.5 mb-1 h-1 w-9 shrink-0 rounded-full bg-black/15 dark:bg-white/20"></div>
@@ -729,7 +729,7 @@
 {#if uploadStore.conflictJob}
   <div
     use:backdropClose={() => uploadStore.resolveConflict('skip')}
-    class="k-anim-backdrop fixed inset-0 z-[75] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+    class="k-anim-backdrop fixed inset-0 z-[75] flex items-center justify-center bg-black/60 p-4"
   >
     <div class="glass-float k-anim-pop w-full max-w-sm space-y-3.5 rounded-3xl p-5 shadow-2xl">
       <div class="text-[15px] font-semibold">{appStore.t('upload.conflictTitle')}</div>

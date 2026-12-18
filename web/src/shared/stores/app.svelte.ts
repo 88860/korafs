@@ -1,4 +1,5 @@
 import type { FileEntry } from '../api/client';
+import { clearAllThumbCache } from '../actions/thumb';
 import { normalizeLocale, translate, translateError, type Locale } from '../i18n/index.svelte';
 
 type ThemePresetId = 'carbon_dark' | 'porcelain_light' | 'obsidian_ember' | 'slate_mist' | 'graphite_indigo' | 'warm_linen' | 'custom';
@@ -206,7 +207,7 @@ export const DEFAULT_UI: UiConfig = {
   surface_color: '#131316',
   bg_pattern: '',
   bg_custom: '',
-  glass_opacity: 86,
+  glass_opacity: 72,
   icon_pack: 'minimal',
   login_style: 'focused',
   site_icon_url: '',
@@ -460,7 +461,6 @@ class AppStore {
   settingsCache: any = null;
   dlStatusesCache: Record<string, any> | null = null;
   xunleiAuthCache: any = null;
-  dlTasksCache: any[] | null = null;
   dlEnginesCache: string[] | null = null;
   dlDefaultsCache: { qb: string; aria2: string; transmission: string; xunlei: string } | null = null;
 
@@ -516,9 +516,30 @@ class AppStore {
     this.dirScrollCache.clear();
     this.settingsCache = null;
     this.dlStatusesCache = null;
-    this.dlTasksCache = null;
+    this.xunleiAuthCache = null;
     this.dlEnginesCache = null;
     this.dlDefaultsCache = null;
+  }
+
+  /** 退出登录或会话失效时彻底清空用户视图状态与私有缩略图缓存，防止跨账号残留 */
+  resetSession() {
+    this.user = null;
+    this.activeTab = 'files';
+    this.settingsSection = 'home';
+    this.settingsTargetSection = null;
+    this.currentMount = 'root';
+    this.currentPath = '';
+    this.entries = [];
+    this.activeDocument = null;
+    this.activeImage = null;
+    this.activePopover = 'none';
+    this.mediaPlaying = false;
+    this.bottomBarActive = false;
+    this.taskSheetOpen = false;
+    this.welcomeNoticeOpen = false;
+    this.backHandler = null;
+    this.clearAllPageCaches();
+    clearAllThumbCache();
   }
 
   buildRouteHash(): string {

@@ -99,9 +99,9 @@ pub fn decide_play_mode(
     let fmp4_remux_video_ok = !info.is_interlaced && (h264_ok || hevc_ok || vp9_ok || av1_ok);
 
     let c = info.container.to_lowercase();
-    let is_mkv = c.contains("matroska");
+    let is_mkv = c == "mkv" || c.contains("matroska");
     let is_webm = !is_mkv && c.contains("webm");
-    let is_mp4_mov = c.contains("mp4") || c.contains("mov");
+    let is_mp4_mov = c.contains("mp4") || c.contains("mov") || c == "m4v";
     let unsupported_container = c.contains("avi")
         || c.contains("mpegts")
         || c.contains("flv")

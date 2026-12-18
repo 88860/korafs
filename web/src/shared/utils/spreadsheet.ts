@@ -46,7 +46,7 @@ function parseDelimitedText(text: string, delimiter: string): string[][] {
       } else {
         cell += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && cell.length === 0) {
       inQuotes = true;
     } else if (ch === delimiter) {
       row.push(cell);
@@ -90,7 +90,10 @@ function serializeDelimitedText(rows: string[][], delimiter: string): string {
 }
 
 function normalizeRows(rawRows: string[][]): string[][] {
-  const colCount = Math.max(6, ...rawRows.map((r) => r.length));
+  let colCount = 6;
+  for (let i = 0; i < rawRows.length; i++) {
+    if (rawRows[i].length > colCount) colCount = rawRows[i].length;
+  }
   const base = rawRows.length > 0 ? rawRows : [['']];
   return base.map((r) => {
     const copy = [...r];
@@ -222,9 +225,19 @@ export async function serializeSpreadsheet(tabs: SheetTab[], ext: string): Promi
             const text = String(val ?? '');
             if (!text) return '';
             const ref = `${colRef(cIdx)}${rIdx + 1}`;
-            const num = Number(text);
-            if (text.trim() !== '' && Number.isFinite(num) && /^-?\d+(\.\d+)?$/.test(text.trim())) {
-              return `<c r="${ref}"><v>${text.trim()}</v></c>`;
+            const trimmed = text.trim();
+            // 保留前导零（如 00123）及超过 15 位有效数字的长数字（身份证/订单号）为文本，防止 Excel IEEE-754 精度丢失
+            const hasLeadingZero = /^-?0\d/.test(trimmed);
+            const digitsOnly = trimmed.replace(/[^0-9]/g, '');
+            const num = Number(trimmed);
+            if (
+              trimmed !== '' &&
+              !hasLeadingZero &&
+              digitsOnly.length <= 15 &&
+              Number.isFinite(num) &&
+              /^-?\d+(\.\d+)?$/.test(trimmed)
+            ) {
+              return `<c r="${ref}"><v>${trimmed}</v></c>`;
             }
             return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(text)}</t></is></c>`;
           })

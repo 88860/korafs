@@ -8,10 +8,16 @@ function escapeHtml(raw: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function escapeAttr(raw: string): string {
+  return escapeHtml(raw).replace(/'/g, '&#39;');
+}
+
 function sanitizeMdUrl(raw: string, allowDataImg = false): string {
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
   if (!cleaned) return '#';
   const lower = cleaned.toLowerCase();
+  // 禁止协议相对 URL (//host)，避免绕过外链/同源判断
+  if (lower.startsWith('//')) return '#';
   const allowed =
     lower.startsWith('https://') ||
     lower.startsWith('http://') ||
@@ -20,42 +26,177 @@ function sanitizeMdUrl(raw: string, allowDataImg = false): string {
     lower.startsWith('./') ||
     lower.startsWith('../') ||
     lower.startsWith('#') ||
-    (allowDataImg && /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(lower));
+    (allowDataImg && /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(lower));
   if (!allowed) return '#';
-  return cleaned.replace(/"/g, '&quot;');
+  return escapeAttr(cleaned);
 }
 
-function renderMdInline(raw: string): string {
-  const codeTokens: string[] = [];
-  let out = raw.replace(/`([^`]+)`/g, (_m, code: string) => {
-    const idx = codeTokens.length;
-    codeTokens.push(
-      `<code class="rounded-md bg-black/8 px-1.5 py-0.5 font-mono text-[0.85em] dark:bg-white/12">${escapeHtml(code)}</code>`
-    );
-    return `\u0000CODE${idx}\u0000`;
-  });
-  out = escapeHtml(out);
-  // Images ![alt](url)
-  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_m, alt: string, url: string) => {
-    return `<img src="${sanitizeMdUrl(url, true)}" alt="${alt}" loading="lazy" class="my-2 max-h-96 max-w-full rounded-xl object-contain" />`;
-  });
-  // Links [text](url)
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_m, label: string, url: string) => {
-    const safe = sanitizeMdUrl(url);
-    const extAttr = /^https?:\/\//i.test(safe) ? ' target="_blank" rel="noopener noreferrer"' : '';
-    return `<a href="${safe}"${extAttr} class="text-[var(--accent)] underline decoration-[var(--accent-40)] underline-offset-2 hover:decoration-[var(--accent)]">${label}</a>`;
-  });
-  // Strikethrough ~~text~~
-  out = out.replace(/~~([^~]+)~~/g, '<del class="opacity-65">$1</del>');
-  // Bold + Italic ***text***
-  out = out.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
-  // Bold **text** or __text__
-  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-  // Italic *text* or _text_
-  out = out.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
-  out = out.replace(/(?<![\w])_([^_]+)_(?![\w])/g, '<em>$1</em>');
-  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i: string) => codeTokens[Number(i)] || '');
+/** 解析平衡的 [...] 括号区间，返回闭合下标或 -1 */
+function findClosingBracket(s: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < s.length; i++) {
+    if (s[i] === '\\' && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (s[i] === '[') depth++;
+    else if (s[i] === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** 解析 Markdown 链接目标 (...)，剥离可选引号标题，返回 { url, endIdx } 或 null */
+function parseLinkDest(s: string, openParenIdx: number): { url: string; endIdx: number } | null {
+  if (s[openParenIdx] !== '(') return null;
+  let depth = 1;
+  let i = openParenIdx + 1;
+  while (i < s.length && depth > 0) {
+    if (s[i] === '\\' && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') depth--;
+    if (depth === 0) break;
+    i++;
+  }
+  if (depth !== 0) return null;
+  const inside = s.slice(openParenIdx + 1, i).trim();
+  if (!inside) return null;
+  // 兼容 <url> 与 url "title"
+  let url = inside;
+  if (url.startsWith('<')) {
+    const gt = url.indexOf('>');
+    if (gt > 1) url = url.slice(1, gt);
+  } else {
+    const spaceIdx = url.search(/\s/);
+    if (spaceIdx > 0) url = url.slice(0, spaceIdx);
+  }
+  return { url, endIdx: i };
+}
+
+/** 单遍词法扫描渲染 Markdown 行内语法：永不对已输出的 HTML 标签二次跑正则，杜绝属性注入与 URL 下划线破坏 */
+function renderMdInline(raw: string, depth = 0): string {
+  if (depth > 8) return escapeHtml(raw);
+  let out = '';
+  let i = 0;
+  const len = raw.length;
+
+  while (i < len) {
+    const ch = raw[i];
+
+    // 1. 反斜杠转义
+    if (ch === '\\' && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|<>]/.test(raw[i + 1])) {
+      out += escapeHtml(raw[i + 1]);
+      i += 2;
+      continue;
+    }
+
+    // 2. 行内代码 `code`（支持多反引号定界）
+    if (ch === '`') {
+      let ticks = 1;
+      while (i + ticks < len && raw[i + ticks] === '`') ticks++;
+      const delim = '`'.repeat(ticks);
+      const close = raw.indexOf(delim, i + ticks);
+      if (close > i + ticks) {
+        const code = raw.slice(i + ticks, close);
+        out += `<code class="rounded-md bg-black/8 px-1.5 py-0.5 font-mono text-[0.85em] dark:bg-white/12">${escapeHtml(code)}</code>`;
+        i = close + ticks;
+        continue;
+      }
+    }
+
+    // 3. 图片 ![alt](url)
+    if (ch === '!' && raw[i + 1] === '[') {
+      const closeBracket = findClosingBracket(raw, i + 1);
+      if (closeBracket > i + 1 && raw[closeBracket + 1] === '(') {
+        const dest = parseLinkDest(raw, closeBracket + 1);
+        if (dest) {
+          const alt = raw.slice(i + 2, closeBracket);
+          out += `<img src="${sanitizeMdUrl(dest.url, true)}" alt="${escapeAttr(alt)}" loading="lazy" class="my-2 max-h-96 max-w-full rounded-xl object-contain" />`;
+          i = dest.endIdx + 1;
+          continue;
+        }
+      }
+    }
+
+    // 4. 链接 [label](url)
+    if (ch === '[') {
+      const closeBracket = findClosingBracket(raw, i);
+      if (closeBracket > i + 1 && raw[closeBracket + 1] === '(') {
+        const dest = parseLinkDest(raw, closeBracket + 1);
+        if (dest) {
+          const label = raw.slice(i + 1, closeBracket);
+          const safe = sanitizeMdUrl(dest.url, false);
+          const extAttr = /^https?:\/\//i.test(safe) ? ' target="_blank" rel="noopener noreferrer"' : '';
+          out += `<a href="${safe}"${extAttr} class="text-[var(--accent)] underline decoration-[var(--accent-40)] underline-offset-2 hover:decoration-[var(--accent)]">${renderMdInline(label, depth + 1)}</a>`;
+          i = dest.endIdx + 1;
+          continue;
+        }
+      }
+    }
+
+    // 5. 删除线 ~~text~~
+    if (ch === '~' && raw[i + 1] === '~') {
+      const close = raw.indexOf('~~', i + 2);
+      if (close > i + 2) {
+        out += `<del class="opacity-65">${renderMdInline(raw.slice(i + 2, close), depth + 1)}</del>`;
+        i = close + 2;
+        continue;
+      }
+    }
+
+    // 6. 粗斜体 ***text***
+    if (ch === '*' && raw[i + 1] === '*' && raw[i + 2] === '*') {
+      const close = raw.indexOf('***', i + 3);
+      if (close > i + 3) {
+        out += `<strong><em>${renderMdInline(raw.slice(i + 3, close), depth + 1)}</em></strong>`;
+        i = close + 3;
+        continue;
+      }
+    }
+
+    // 7. 粗体 **text** 或 __text__
+    if ((ch === '*' && raw[i + 1] === '*') || (ch === '_' && raw[i + 1] === '_')) {
+      const prevChar = i > 0 ? raw[i - 1] : '';
+      const validOpen = ch === '*' || !/\w/.test(prevChar);
+      if (validOpen) {
+        const marker = ch + ch;
+        const close = raw.indexOf(marker, i + 2);
+        const nextChar = close >= 0 && close + 2 < len ? raw[close + 2] : '';
+        if (close > i + 2 && (ch === '*' || !/\w/.test(nextChar))) {
+          out += `<strong>${renderMdInline(raw.slice(i + 2, close), depth + 1)}</strong>`;
+          i = close + 2;
+          continue;
+        }
+      }
+    }
+
+    // 8. 斜体 *text* 或 _text_
+    if (ch === '*' || ch === '_') {
+      const prevChar = i > 0 ? raw[i - 1] : '';
+      const validOpen = ch === '*' || !/\w/.test(prevChar);
+      if (validOpen) {
+        let close = raw.indexOf(ch, i + 1);
+        while (close > i + 1 && ch === '*' && raw[close + 1] === '*') {
+          close = raw.indexOf(ch, close + 2);
+        }
+        const nextChar = close >= 0 && close + 1 < len ? raw[close + 1] : '';
+        if (close > i + 1 && (ch === '*' || !/\w/.test(nextChar))) {
+          out += `<em>${renderMdInline(raw.slice(i + 1, close), depth + 1)}</em>`;
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+
+    out += escapeHtml(ch);
+    i++;
+  }
+
   return out;
 }
 

@@ -90,12 +90,54 @@ if id "${KORAFS_USER}" >/dev/null 2>&1; then
     "${SYNO_CONF}" 2>/dev/null || true
 fi
 
-# 3. 对配置挂载路径下的所有文件和子目录赋予所有权（首次部署递归赋权并写标记，后续重启秒级跳过）
+# 2.5 强制收紧核心配置与数据库文件权限（SEC-04）
 if [ -f "${KORAFS_CONFIG}" ]; then
+  chmod 0600 "${KORAFS_CONFIG}" 2>/dev/null || true
+  if id "${KORAFS_USER}" >/dev/null 2>&1; then
+    chown "${KORAFS_USER}:${KORAFS_USER}" "${KORAFS_CONFIG}" 2>/dev/null || true
+  fi
+fi
+for db_f in "${KORAFS_HOME}/data/korafs.db" "${KORAFS_HOME}/data/korafs.db-wal" "${KORAFS_HOME}/data/korafs.db-shm"; do
+  if [ -f "${db_f}" ]; then
+    chmod 0600 "${db_f}" 2>/dev/null || true
+  fi
+done
+
+is_dangerous_mount_path() {
+  p="$1"
+  case "${p}" in
+    ""|"/"|"/etc"|"/etc/"*|"/usr"|"/usr/"*|"/bin"|"/bin/"*|"/sbin"|"/sbin/"*|"/lib"|"/lib/"*|"/lib64"|"/lib64/"*|"/var"|"/proc"|"/proc/"*|"/sys"|"/sys/"*|"/dev"|"/dev/"*|"/boot"|"/boot/"*|"/root"|"/root/"*|"/run"|"/run/"*|*"/../"*|*"/.."|".."/*)
+      return 0
+      ;;
+  esac
+  case "${p}" in
+    "${KORAFS_HOME}/deploy"|"${KORAFS_HOME}/deploy/"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# 3. 仅对 mounts: 分区下的安全挂载路径赋予所有权（首次部署递归赋权并写标记，后续重启秒级跳过）
+if [ -f "${KORAFS_CONFIG}" ]; then
+  in_mounts=0
   while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+    case "${raw_line}" in
+      "mounts:"*)
+        in_mounts=1
+        continue
+        ;;
+      [a-zA-Z0-9_-]*:*)
+        in_mounts=0
+        continue
+        ;;
+    esac
+    [ "${in_mounts}" -eq 1 ] || continue
     case "${raw_line}" in
       *path:*)
         trimmed="${raw_line#"${raw_line%%[![:space:]]*}"}"
+        trimmed="${trimmed#- }"
+        trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
         case "${trimmed}" in
           path:*)
             val="${trimmed#path:}"
@@ -108,33 +150,42 @@ if [ -f "${KORAFS_CONFIG}" ]; then
             val="${val%\'}"
             case "${val}" in
               /*)
-                if [ "${val}" != "/" ]; then
-                  mkdir -p "${val}" 2>/dev/null || true
-                  mark_key="$(printf '%s' "${val}" | cksum | awk '{print $1 "_" $2}')"
-                  mark_file="${CHOWN_MARK_DIR}/${mark_key}.done"
-                  if [ ! -f "${mark_file}" ]; then
-                    if id "${KORAFS_USER}" >/dev/null 2>&1; then
-                      chown -R "${KORAFS_USER}:${KORAFS_USER}" "${val}" 2>/dev/null || true
-                      if command -v setfacl >/dev/null 2>&1; then
-                        setfacl -R -m "u:${KORAFS_USER}:rwX,g:${KORAFS_USER}:rwX" "${val}" 2>/dev/null || true
-                        setfacl -R -d -m "u:${KORAFS_USER}:rwx,g:${KORAFS_USER}:rwx" "${val}" 2>/dev/null || true
-                      fi
-                    fi
-                    chmod -R u+rwX "${val}" 2>/dev/null || true
-                    printf '%s\n' "${val}" > "${mark_file}" 2>/dev/null || true
-                    if id "${KORAFS_USER}" >/dev/null 2>&1; then
-                      chown "${KORAFS_USER}:${KORAFS_USER}" "${mark_file}" 2>/dev/null || true
-                    fi
-                  else
-                    if id "${KORAFS_USER}" >/dev/null 2>&1; then
-                      chown "${KORAFS_USER}:${KORAFS_USER}" "${val}" 2>/dev/null || true
-                      if command -v setfacl >/dev/null 2>&1; then
-                        setfacl -m "u:${KORAFS_USER}:rwX,g:${KORAFS_USER}:rwX" "${val}" 2>/dev/null || true
-                        setfacl -d -m "u:${KORAFS_USER}:rwx,g:${KORAFS_USER}:rwx" "${val}" 2>/dev/null || true
-                      fi
-                    fi
-                    chmod u+rwX "${val}" 2>/dev/null || true
+                val_norm="${val%/}"
+                [ -n "${val_norm}" ] || val_norm="/"
+                if is_dangerous_mount_path "${val_norm}"; then
+                  continue
+                fi
+                if [ -L "${val_norm}" ]; then
+                  resolved="$(readlink -f "${val_norm}" 2>/dev/null || true)"
+                  if [ -z "${resolved}" ] || is_dangerous_mount_path "${resolved}"; then
+                    continue
                   fi
+                fi
+                mkdir -p "${val_norm}" 2>/dev/null || true
+                mark_key="$(printf '%s' "${val_norm}" | cksum | awk '{print $1 "_" $2}')"
+                mark_file="${CHOWN_MARK_DIR}/${mark_key}.done"
+                if [ ! -f "${mark_file}" ]; then
+                  if id "${KORAFS_USER}" >/dev/null 2>&1; then
+                    chown -R "${KORAFS_USER}:${KORAFS_USER}" "${val_norm}" 2>/dev/null || true
+                    if command -v setfacl >/dev/null 2>&1; then
+                      setfacl -R -m "u:${KORAFS_USER}:rwX,g:${KORAFS_USER}:rwX" "${val_norm}" 2>/dev/null || true
+                      setfacl -R -d -m "u:${KORAFS_USER}:rwx,g:${KORAFS_USER}:rwx" "${val_norm}" 2>/dev/null || true
+                    fi
+                  fi
+                  chmod -R u+rwX "${val_norm}" 2>/dev/null || true
+                  printf '%s\n' "${val_norm}" > "${mark_file}" 2>/dev/null || true
+                  if id "${KORAFS_USER}" >/dev/null 2>&1; then
+                    chown "${KORAFS_USER}:${KORAFS_USER}" "${mark_file}" 2>/dev/null || true
+                  fi
+                else
+                  if id "${KORAFS_USER}" >/dev/null 2>&1; then
+                    chown "${KORAFS_USER}:${KORAFS_USER}" "${val_norm}" 2>/dev/null || true
+                    if command -v setfacl >/dev/null 2>&1; then
+                      setfacl -m "u:${KORAFS_USER}:rwX,g:${KORAFS_USER}:rwX" "${val_norm}" 2>/dev/null || true
+                      setfacl -d -m "u:${KORAFS_USER}:rwx,g:${KORAFS_USER}:rwx" "${val_norm}" 2>/dev/null || true
+                    fi
+                  fi
+                  chmod u+rwX "${val_norm}" 2>/dev/null || true
                 fi
                 ;;
             esac

@@ -145,9 +145,9 @@ pub async fn fetch_latest_trackers_fast() -> Vec<String> {
     Vec::new()
 }
 
-/// 格式化为 aria2 `bt-tracker` 所需的逗号分隔字符串（上限 150 条以完整覆盖 XIU2 all.txt 且避免超长 RPC）
+/// 格式化为 aria2 `bt-tracker` 所需的逗号分隔字符串（严格遵守 DL-02 上限 80 条，避免超长 RPC）
 pub fn join_for_aria2(trackers: &[String]) -> String {
-    trackers.iter().take(150).cloned().collect::<Vec<_>>().join(",")
+    trackers.iter().take(80).cloned().collect::<Vec<_>>().join(",")
 }
 
 /// 格式化为 qBittorrent `add_trackers` / `torrents/addTrackers` 所需的换行分隔字符串

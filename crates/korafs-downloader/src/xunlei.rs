@@ -978,23 +978,35 @@ impl XunleiClient {
             let dl_speed = if status == "downloading" { raw_dl_speed } else { 0 };
             let ul_speed = if status == "downloading" { raw_ul_speed } else { 0 };
 
-            // 映射回 KoraFS 托管目录路径，避免虚拟路径导致权限过滤误藏任务
+            // 保留隔离账号的真实子目录路径，仅将迅雷虚拟前缀重映射到托管目录
             let raw_save = v["params"]["real_path"]
                 .as_str()
                 .or_else(|| v["save_path"].as_str())
                 .unwrap_or("")
                 .trim();
-            let save_path = if !self.cfg.save_path.trim().is_empty()
-                && (raw_save.is_empty()
-                    || raw_save.starts_with("/data")
-                    || raw_save.starts_with("/downloads")
-                    || raw_save.starts_with("/xunlei"))
-            {
-                self.cfg.save_path.trim().to_string()
-            } else if !raw_save.is_empty() {
-                raw_save.to_string()
+            let cfg_save = self.cfg.save_path.trim().trim_end_matches('/');
+            let save_path = if !cfg_save.is_empty() {
+                if raw_save.is_empty() {
+                    cfg_save.to_string()
+                } else if raw_save == cfg_save || raw_save.starts_with(&format!("{cfg_save}/")) {
+                    raw_save.to_string()
+                } else if let Some(sub) = raw_save
+                    .strip_prefix("/downloads/")
+                    .or_else(|| raw_save.strip_prefix("/xunlei/"))
+                {
+                    let sub_clean = sub.trim_start_matches('/');
+                    if sub_clean.is_empty() {
+                        cfg_save.to_string()
+                    } else {
+                        format!("{cfg_save}/{sub_clean}")
+                    }
+                } else if raw_save == "/downloads" || raw_save == "/xunlei" {
+                    cfg_save.to_string()
+                } else {
+                    raw_save.to_string()
+                }
             } else {
-                self.cfg.save_path.trim().to_string()
+                raw_save.to_string()
             };
 
             let created_at = v["created_time"]
@@ -1099,13 +1111,14 @@ impl XunleiClient {
             .await
     }
 
-    /// 对 HTTP/HTTPS 直链尝试 HEAD / Range 探测文件大小（作为 resource/list 无大小时的兜底）
+    /// 对 HTTP/HTTPS 公网直链尝试 HEAD / Range 探测文件大小（严格 SSRF 校验 + 禁止跳转）
     async fn probe_http_content_length(&self, uri: &str) -> u64 {
-        let lower = uri.to_ascii_lowercase();
-        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        if !crate::hub::naming::is_public_probe_url(uri) {
             return 0;
         }
-        if let Ok(resp) = self.fast_client.head(uri).send().await
+        let client = crate::hub::naming::shared_probe_client();
+        if let Ok(resp) = client.head(uri).send().await
+            && !resp.status().is_redirection()
             && let Some(cl) = resp
                 .headers()
                 .get(reqwest::header::CONTENT_LENGTH)
@@ -1115,12 +1128,12 @@ impl XunleiClient {
         {
             return cl;
         }
-        if let Ok(resp) = self
-            .fast_client
+        if let Ok(resp) = client
             .get(uri)
             .header(reqwest::header::RANGE, "bytes=0-0")
             .send()
             .await
+            && !resp.status().is_redirection()
             && let Some(cr) = resp
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
@@ -1182,9 +1195,9 @@ impl XunleiClient {
         params.insert("file_size".into(), Value::String(effective_size.to_string()));
         params.insert("file_count".into(), Value::String(file_count.max(1).to_string()));
         params.insert("total_file_count".into(), Value::String(file_count.max(1).to_string()));
-        // omitempty 规则：单文件或索引 0 不传 sub_file_index
+        // omitempty 规则：仅当单文件且索引为 0 时省略 sub_file_index；多文件种子单选索引 0 必须保留
         let sub_trimmed = sub_file_index.trim();
-        if !sub_trimmed.is_empty() && sub_trimmed != "0" {
+        if !sub_trimmed.is_empty() && (file_count > 1 || sub_trimmed != "0") {
             params.insert("sub_file_index".into(), Value::String(sub_trimmed.to_string()));
         }
         if !parent_folder_id.is_empty() {
@@ -1336,8 +1349,15 @@ impl XunleiClient {
             roots.push(std::path::PathBuf::from(save_dir));
         }
         if let Ok(files) = self.list_files(id).await {
+            let save_root_path = (!save_dir.is_empty()).then(|| std::path::Path::new(save_dir));
             for f in files {
                 if let Some(p) = f.disk_path {
+                    // 严格校验上游返回的 RealPath 位于下载目录之内，防恶意路径越界删除
+                    if let Some(sr) = save_root_path
+                        && !crate::hub::path_within_root(&p, sr)
+                    {
+                        continue;
+                    }
                     if let Some(parent) = p.parent()
                         && !roots.iter().any(|r| r == parent)
                         && !save_dir.is_empty()
@@ -1895,8 +1915,14 @@ enum BVal<'a> {
     Dict(Vec<(&'a [u8], BVal<'a>, usize, usize)>), // (key, val, val_start, val_end)
 }
 
+const MAX_BENCODE_DEPTH: usize = 64;
+
 fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize) -> Option<BVal<'a>> {
-    if *pos >= data.len() {
+    parse_bencode_depth(data, pos, 0)
+}
+
+fn parse_bencode_depth<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Option<BVal<'a>> {
+    if depth > MAX_BENCODE_DEPTH || *pos >= data.len() {
         return None;
     }
     match data[*pos] {
@@ -1912,7 +1938,7 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize) -> Option<BVal<'a>> {
             *pos += 1;
             let mut list = Vec::new();
             while *pos < data.len() && data[*pos] != b'e' {
-                list.push(parse_bencode(data, pos)?);
+                list.push(parse_bencode_depth(data, pos, depth + 1)?);
             }
             if *pos >= data.len() {
                 return None;
@@ -1924,12 +1950,12 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize) -> Option<BVal<'a>> {
             *pos += 1;
             let mut entries = Vec::new();
             while *pos < data.len() && data[*pos] != b'e' {
-                let key = match parse_bencode(data, pos)? {
+                let key = match parse_bencode_depth(data, pos, depth + 1)? {
                     BVal::Bytes(b) => b,
                     _ => return None,
                 };
                 let v_start = *pos;
-                let val = parse_bencode(data, pos)?;
+                let val = parse_bencode_depth(data, pos, depth + 1)?;
                 let v_end = *pos;
                 entries.push((key, val, v_start, v_end));
             }
@@ -1943,11 +1969,12 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize) -> Option<BVal<'a>> {
             let colon = data[*pos..].iter().position(|&b| b == b':')? + *pos;
             let len: usize = std::str::from_utf8(&data[*pos..colon]).ok()?.parse().ok()?;
             *pos = colon + 1;
-            if *pos + len > data.len() {
+            let end = (*pos).checked_add(len)?;
+            if end > data.len() {
                 return None;
             }
-            let slice = &data[*pos..*pos + len];
-            *pos += len;
+            let slice = &data[*pos..end];
+            *pos = end;
             Some(BVal::Bytes(slice))
         }
         _ => None,

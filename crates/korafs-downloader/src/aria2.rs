@@ -735,6 +735,17 @@ impl Aria2Engine {
                 if d.is_empty() { None } else { Some(d) }
             });
         let stage_dir = dir.and_then(|d| crate::hub::make_meta_stage_dir(d, "a2"));
+        struct StageDirGuard {
+            dir: Option<std::path::PathBuf>,
+        }
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(ref sd) = self.dir {
+                    crate::hub::cleanup_meta_stage_dir(sd);
+                }
+            }
+        }
+        let mut stage_guard = StageDirGuard { dir: stage_dir.clone() };
         if let Some(ref sd) = stage_dir {
             opts.insert("dir".into(), json!(sd.to_string_lossy()));
         } else if let Some(d) = dir {
@@ -747,14 +758,11 @@ impl Aria2Engine {
             .unwrap_or("")
             .to_string();
         if gid.is_empty() {
-            if let Some(ref sd) = stage_dir {
-                crate::hub::cleanup_meta_stage_dir(sd);
-            }
             return Err(AppError::BadRequest("aria2 无法解析该种子文件".into()));
         }
         self.record_created(&gid);
         if let Ok(mut map) = self.inspected_torrents.lock() {
-            map.insert(gid.clone(), (torrent_b64.to_string(), stage_dir));
+            map.insert(gid.clone(), (torrent_b64.to_string(), stage_guard.dir.take()));
         }
         let st = self.rpc("aria2.tellStatus", vec![json!(&gid)]).await.unwrap_or(Value::Null);
         let dir_prefix = st["dir"].as_str().unwrap_or("").trim_end_matches('/');
