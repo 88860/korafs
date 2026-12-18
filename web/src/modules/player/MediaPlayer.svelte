@@ -871,7 +871,7 @@
       else if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = true;
       videoEl.playbackRate = rate;
     }
-    showToast(appStore.t('player.speedNotice', { rate }));
+    showToast(`${fmtBoostRate(rate)}×`, 900);
   }
 
   function cancelLockedBoostSpeed() {
@@ -886,7 +886,7 @@
     }
     boostUnlockHoldConsumed = true;
     suppressNextTapUntil = Date.now() + 480;
-    showToast(appStore.t('player.speedUnlockedNotice', { rate: fmtBoostRate(target) }));
+    showToast(`${fmtBoostRate(target)}×`, 900);
     try { navigator.vibrate?.(12); } catch {}
   }
 
@@ -904,8 +904,7 @@
     seekAbsoluteSec(target);
     revealControls(true);
     const sign = deltaSec >= 0 ? '+' : '';
-    const label = deltaSec < 0 ? appStore.t('player.seekBack') : appStore.t('player.seekForward');
-    showSeekHud(side, `${label} ${sign}${deltaSec}s · ${fmtClock(target)}`, 650);
+    showSeekHud(side, `${sign}${deltaSec}s · ${fmtClock(target)}`, 650);
   }
 
   function setVolumeVal(v: number) {
@@ -1998,7 +1997,7 @@
         speedBoostLocked = false;
         playbackRate = 1;
         if (videoEl) videoEl.playbackRate = 1;
-        showToast(appStore.t('player.speedNotice', { rate: 1 }));
+        showToast('1×', 900);
       } else {
         if (!speedBoostLocked) lockedBoostReturnRate = prevRate;
         speedBoostLocked = true;
@@ -2335,9 +2334,8 @@
     requestPreviewThumb(target);
     revealControls(true);
     const sign = effDelta >= 0 ? '+' : '';
-    const label = dir === 'left' ? appStore.t('player.seekBack') : appStore.t('player.seekForward');
     keySeekDeltaLabel = `${sign}${effDelta}s`;
-    showSeekHud(dir, `${label} ${sign}${effDelta}s · ${fmtClock(target)}`, 600);
+    showSeekHud(dir, `${sign}${effDelta}s · ${fmtClock(target)}`, 600);
     if (keySeekPreviewHoldTimer) clearTimeout(keySeekPreviewHoldTimer);
     keySeekPreviewHoldTimer = setTimeout(() => {
       keySeekPreviewHoldTimer = null;
@@ -2418,8 +2416,7 @@
         const effDelta = Math.round(keySeekDeltaSec);
         const sign = effDelta >= 0 ? '+' : '';
         keySeekDeltaLabel = `${sign}${effDelta}s`;
-        const label = dir === 'left' ? appStore.t('player.seekBack') : appStore.t('player.seekForward');
-        showSeekHud(dir, `${label} ${sign}${effDelta}s · ${fmtClock(nextTarget)}`, 0);
+        showSeekHud(dir, `${sign}${effDelta}s · ${fmtClock(nextTarget)}`, 0);
         return;
       }
 
@@ -2444,8 +2441,7 @@
       const effDelta = Math.round(keySeekDeltaSec);
       const sign = effDelta >= 0 ? '+' : '';
       keySeekDeltaLabel = `${sign}${effDelta}s`;
-      const label = dir === 'left' ? appStore.t('player.seekBack') : appStore.t('player.seekForward');
-      showSeekHud(dir, `${label} ${sign}${effDelta}s · ${fmtClock(nextTarget)}`, 800);
+      showSeekHud(dir, `${sign}${effDelta}s · ${fmtClock(nextTarget)}`, 800);
 
       if (keySeekCommitTimer) clearTimeout(keySeekCommitTimer);
       keySeekCommitTimer = setTimeout(() => {
@@ -2750,9 +2746,9 @@
         lockHintVisible = false;
         revealControls(true);
       }}
-      class="cinema-glass absolute top-1/2 left-5 z-40 flex h-11 -translate-y-1/2 items-center gap-2 rounded-full px-4 text-xs font-medium text-white shadow-xl transition active:scale-95"
+      class="cinema-glass absolute top-1/2 left-5 z-40 flex h-10 -translate-y-1/2 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium whitespace-nowrap text-white shadow-xl transition active:scale-95"
     >
-      <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg viewBox="0 0 24 24" class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <rect x="3" y="11" width="18" height="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" />
       </svg>
       <span class="leading-none">{appStore.t('player.unlockScreen')}</span>
@@ -3526,24 +3522,24 @@
   <!-- 快进/快退与滑动时间 HUD -->
   {#if seekFeedback}
     <div
-      class="cinema-glass pointer-events-none absolute top-1/2 z-35 flex h-9 -translate-y-1/2 items-center rounded-full px-4 text-xs font-semibold text-white tabular-nums shadow-xl {seekFeedback.side === 'left' ? 'left-6 sm:left-10' : seekFeedback.side === 'right' ? 'right-6 sm:right-10' : 'left-1/2 -translate-x-1/2'}"
+      class="cinema-glass pointer-events-none absolute top-1/2 z-35 flex h-8 -translate-y-1/2 items-center rounded-full px-3.5 text-xs font-semibold whitespace-nowrap text-white tabular-nums shadow-xl {seekFeedback.side === 'left' ? 'left-5 sm:left-10' : seekFeedback.side === 'right' ? 'right-5 sm:right-10' : 'left-1/2 -translate-x-1/2'}"
     >
       {seekFeedback.text}
     </div>
   {/if}
 
-  <!-- 触屏 / 鼠标长按倍速一体变形胶囊（单容器橡胶阻尼下滑 + 内嵌进度条与锁扣态平滑切换，绝零重叠） -->
+  <!-- 触屏 / 鼠标长按倍速一体变形胶囊（极简单行 + 橡胶阻尼下滑 + 内嵌进度条，零换行零重叠） -->
   {#if touchBoostActive}
     <div
       class="cinema-boost-enter pointer-events-none absolute left-1/2 z-35 -translate-x-1/2"
       style="top: calc(max(0.75rem, env(safe-area-inset-top)) + 2.65rem);"
     >
       <div
-        class="cinema-boost-card min-w-[172px] overflow-hidden rounded-2xl border backdrop-blur-2xl transition-[border-color,background-color,box-shadow] duration-200 {touchBoostWillLock ? 'border-[#ff4d57]/65 bg-[#1b1114]/92 shadow-[0_12px_32px_rgba(229,9,20,0.34)]' : 'border-white/14 bg-[#121216]/88 shadow-[0_10px_28px_rgba(0,0,0,0.48)]'}"
+        class="cinema-boost-card min-w-[118px] overflow-hidden rounded-2xl border backdrop-blur-2xl transition-[border-color,background-color,box-shadow] duration-200 {touchBoostWillLock ? 'border-[#ff4d57]/65 bg-[#1b1114]/92 shadow-[0_10px_28px_rgba(229,9,20,0.34)]' : 'border-white/14 bg-[#121216]/88 shadow-[0_10px_26px_rgba(0,0,0,0.48)]'}"
         style="transform: translate3d(0, {boostCapsuleOffsetY}px, 0) scale({touchBoostWillLock ? 1.03 : 1});"
       >
-        <!-- 上半区：实时倍速读数 + 顺滑双三角快进波纹 -->
-        <div class="flex items-center justify-center gap-2 px-4 pt-2 pb-1.5 text-xs font-semibold text-white">
+        <!-- 上半区：极简倍速数值 + 双三角阶梯光波 -->
+        <div class="flex items-center justify-center gap-1.5 px-3.5 pt-1.5 pb-1 text-xs font-semibold whitespace-nowrap text-white">
           <span
             class="text-white/40 transition-opacity duration-150"
             style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
@@ -3552,32 +3548,31 @@
             <path class="cinema-ff-tri-1" d="M4 17.5L12 12L4 6.5v11z" />
             <path class="cinema-ff-tri-2" d="M12.5 17.5L20.5 12L12.5 6.5v11z" />
           </svg>
-          <span class="tabular-nums tracking-tight">{appStore.t('player.fastForwarding', { rate: fmtBoostRate(touchBoostRate) })}</span>
+          <span class="tabular-nums tracking-tight">{fmtBoostRate(touchBoostRate)}×</span>
           <span
             class="text-white/40 transition-opacity duration-150"
             style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
           >›</span>
         </div>
 
-        <!-- 下半区：一体内嵌下滑锁定轨（丝滑横向液态填充 + 锁扣图标自然闭合） -->
-        <div class="relative flex items-center justify-center gap-1.5 border-t border-white/10 px-3.5 py-1.5 text-[11px] font-medium">
-          <!-- 下滑进度液态底纹 -->
+        <!-- 下半区：一体内嵌下滑锁轨（横向液态填充 + 锁扣轻弹闭合） -->
+        <div class="relative flex items-center justify-center border-t border-white/10 px-3 py-1 text-[10.5px] font-medium whitespace-nowrap">
           <div
             class="pointer-events-none absolute inset-0 origin-left transition-[background-color] duration-150 {touchBoostWillLock ? 'bg-[#E50914]/88' : 'bg-[#E50914]/28'}"
             style="transform: scaleX({touchBoostWillLock ? 1 : boostLockProgress});"
           ></div>
-          <span class="relative z-10 flex items-center gap-1.5 whitespace-nowrap tabular-nums transition-colors duration-150 {touchBoostWillLock ? 'text-white' : 'text-white/78'}">
+          <span class="relative z-10 flex items-center gap-1 whitespace-nowrap transition-colors duration-150 {touchBoostWillLock ? 'text-white' : 'text-white/75'}">
             {#if touchBoostWillLock}
-              <svg viewBox="0 0 24 24" class="cinema-lock-icon-pop h-3.5 w-3.5 shrink-0 text-white" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 24 24" class="cinema-lock-icon-pop h-3 w-3 shrink-0 text-white" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
               </svg>
-              <span>{appStore.t('player.releaseToLock', { rate: fmtBoostRate(touchBoostRate) })}</span>
+              <span>{appStore.t('player.releaseToLock')}</span>
             {:else}
-              <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-white/75" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-white/70" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
               </svg>
               <span>{appStore.t('player.slideDownToLock')}</span>
-              <svg viewBox="0 0 14 14" class="cinema-down-nudge h-3 w-3 shrink-0 text-white/55" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 14 14" class="cinema-down-nudge h-2.5 w-2.5 shrink-0 text-white/55" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M3.5 5.25L7 8.75L10.5 5.25" />
               </svg>
             {/if}
@@ -3587,31 +3582,29 @@
     </div>
   {/if}
 
-  <!-- 已锁定倍速常驻轻量胶囊（松手后轻盈落位，再次长按屏幕即可取消锁定恢复原速） -->
+  <!-- 已锁定倍速极简微胶囊（仅锁图标 + 倍速，单行零折行；再次长按屏幕解除） -->
   {#if speedBoostLocked && !touchBoostActive && !isLocked && !toastNotice && playbackRate !== 1}
     <div
       class="pointer-events-none absolute left-1/2 z-35 -translate-x-1/2 transition-[top] duration-200"
       style="top: calc(max(0.75rem, env(safe-area-inset-top)) + {controlsVisible ? '2.85rem' : '0.75rem'});"
     >
-      <div class="cinema-locked-speed-pill cinema-glass flex h-7 items-center gap-1.5 rounded-full border-[#ff4d57]/30 px-3 text-[11.5px] font-medium text-white shadow-[0_6px_20px_rgba(0,0,0,0.42)]">
-        <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-[#ff4d57]" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <div class="cinema-locked-speed-pill cinema-glass flex h-6.5 items-center gap-1 rounded-full border-[#ff4d57]/35 px-2.5 text-[11px] font-semibold whitespace-nowrap text-white shadow-[0_6px_18px_rgba(0,0,0,0.42)]">
+        <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-[#ff4d57]" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
           <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
         </svg>
-        <span class="font-semibold tabular-nums">{appStore.t('player.speedLockedPill', { rate: fmtBoostRate(playbackRate) })}</span>
-        <span class="text-white/30">·</span>
-        <span class="text-[11px] text-white/65">{appStore.t('player.holdToUnlockSpeed')}</span>
+        <span class="tabular-nums">{fmtBoostRate(playbackRate)}×</span>
       </div>
     </div>
   {/if}
 
-  <!-- 断点续播恢复胶囊（左下角非打扰提示 + 一键从头播放） -->
+  <!-- 断点续播恢复胶囊（左下角极简提示 + 一键重播） -->
   {#if resumeBanner && !isLocked}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div
       onpointerdown={(e) => e.stopPropagation()}
       onpointerup={(e) => e.stopPropagation()}
       onclick={(e) => e.stopPropagation()}
-      class="cinema-glass absolute left-4 z-35 flex items-center gap-2.5 rounded-full px-3.5 py-1.5 text-xs text-white shadow-xl sm:left-6"
+      class="cinema-glass absolute left-4 z-35 flex items-center gap-2 rounded-full px-3 py-1 text-xs whitespace-nowrap text-white shadow-xl sm:left-6"
       style="bottom: calc(max(5.2rem, {footerHeight + 16}px) + env(safe-area-inset-bottom));"
     >
       <span class="tabular-nums text-white/85">{appStore.t('player.resumedFrom', { time: fmtClock(resumeBanner.sec) })}</span>
@@ -3622,7 +3615,7 @@
           persistResumeProgress(true);
           seekAbsoluteSec(0);
         }}
-        class="rounded-full bg-white/15 px-2.5 py-0.5 font-medium text-white transition hover:bg-white/25"
+        class="rounded-full bg-white/15 px-2 py-0.5 font-medium text-white transition hover:bg-white/25"
       >{appStore.t('player.restartFromZero')}</button>
       <button
         type="button"
@@ -3698,10 +3691,10 @@
     </div>
   {/if}
 
-  <!-- 轻量 Toast 提示 -->
+  <!-- 轻量 Toast 提示（严格单行不折行） -->
   {#if toastNotice}
     <div
-      class="cinema-glass pointer-events-none absolute left-1/2 z-35 -translate-x-1/2 rounded-full px-3.5 py-1.5 text-xs font-medium text-white shadow-xl"
+      class="cinema-glass pointer-events-none absolute left-1/2 z-35 max-w-[calc(100vw-2rem)] -translate-x-1/2 truncate rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap text-white shadow-xl"
       style="top: calc(max(0.75rem, env(safe-area-inset-top)) + 2.75rem);"
     >
       {toastNotice}
