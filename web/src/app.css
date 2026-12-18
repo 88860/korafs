@@ -368,18 +368,6 @@ code, pre, .font-mono {
   contain: layout style;
 }
 
-.k-grid-tile {
-  background: var(--surface-card-glass, var(--surface-card));
-  -webkit-backdrop-filter: blur(14px) saturate(1.25);
-  backdrop-filter: blur(14px) saturate(1.25);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-xs), inset 0 1px 0 var(--glass-highlight, rgba(255, 255, 255, 0.06));
-}
-.k-grid-tile:hover {
-  border-color: var(--border-default);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 var(--glass-highlight, rgba(255, 255, 255, 0.08));
-}
-
 .glass-toolbar {
   background: transparent;
   border-bottom: 1px solid transparent;

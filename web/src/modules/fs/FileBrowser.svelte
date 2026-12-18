@@ -2668,7 +2668,7 @@
           ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path, entry.name); }}
           ondragleave={(e) => { if (entry.is_dir) onDirDragLeave(e, entry.path); }}
           ondrop={(e) => { if (entry.is_dir) onDirDrop(e, entry.path); }}
-          class="k-cv-card k-grid-tile k-tap group relative flex min-w-0 cursor-pointer flex-col items-center overflow-hidden rounded-xl p-2.5 text-center transition-all {isEntryHidden(entry) ? 'opacity-65' : ''} {dropHoverTarget === entry.path ? '!border-[var(--accent)] !bg-[var(--accent-15)] ring-2 ring-[var(--accent)]' : selected.has(entry.path) ? '!border-[var(--accent)] !bg-[var(--accent-14)] ring-1.5 ring-[var(--accent)]' : ''}"
+          class="k-cv-card k-tap group relative flex min-w-0 cursor-pointer flex-col items-center overflow-hidden rounded-xl p-2 text-center transition-colors {isEntryHidden(entry) ? 'opacity-65' : ''} {dropHoverTarget === entry.path ? 'bg-[var(--accent-15)] ring-2 ring-[var(--accent)]' : selected.has(entry.path) ? 'bg-[var(--accent-14)] ring-1.5 ring-[var(--accent)]' : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'}"
           onclick={(e) => { if (inlineRename?.path === entry.path) return; openEntry(entry, e); }}
           onkeydown={(e) => {
             if (inlineRename?.path === entry.path) return;
