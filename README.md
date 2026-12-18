@@ -21,35 +21,35 @@ KoraFS 是一款面向 VPS、自托管服务器与家用 NAS 的**单二进制�
 
 ## 界面预览
 
-全站采用统一极简设计语言，配备吸顶毛玻璃工具栏、**6 套内置深/浅色主题**（碳墨深空、素瓷净白、黑曜琥珀、雾凇冷灰、石墨靛蓝、典藏暖纸）、自定义壁纸与统一毛玻璃透明度调节，以及 **5 种登录页风格**。
+全站采用统一极简毛玻璃设计语言，**6 套内置深/浅色主题**（碳墨深空、素瓷净白、黑曜琥珀、雾凇冷灰、石墨靛蓝、典藏暖纸）**默认全面开启半透明磨砂质感与柔光氛围背景**，并支持自定义壁纸、全局玻璃透明度实时调节与 **5 种登录页风格**。
 
 ### PC 桌面端
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/files.png" alt="KoraFS PC 端文件管理（碳墨深空）" />
-      <br /><sub>桌面端主界面 · 碳墨深空（吸顶工具栏、文件夹项数/容量统计、宫格/列表切换与磁盘胶囊）</sub>
+      <img src="docs/screenshots/files.png" alt="KoraFS PC 端文件管理（碳墨深空 · 毛玻璃多文件预览）" />
+      <br /><sub>桌面端主界面 · 碳墨深空（默认毛玻璃卡片、图片/视频缩略图与播放角标、全格式文档图标及文件夹统计）</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/files-light.png" alt="KoraFS PC 端文件管理（素瓷净白）" />
-      <br /><sub>桌面端主界面 · 素瓷净白（克制的中性灰层级、实时搜索与缩略图预览）</sub>
+      <img src="docs/screenshots/files-light.png" alt="KoraFS PC 端文件管理（素瓷净白 · 毛玻璃多文件预览）" />
+      <br /><sub>桌面端主界面 · 素瓷净白（浅色柔光透雾质感、实时搜索、多格式缩略图宫格与磁盘胶囊）</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings.png" alt="KoraFS PC 端设置中心" />
-      <br /><sub>设置中心（滚动高亮侧边锚点、固定高度摘要卡、二级抽屉配置与极简角色头像）</sub>
+      <br /><sub>设置中心（6 套内置透明主题直选、界面玻璃不透明度实时滑块、滚动高亮侧边锚点与二级抽屉）</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/downloader.png" alt="KoraFS PC 端离线下载控制台" />
-      <br /><sub>离线下载控制台（零布局跳动筛选轨道，按需一键托管 qBittorrent / aria2 / Transmission / 迅雷）</sub>
+      <br /><sub>离线下载控制台（毛玻璃任务卡片、零布局跳动筛选轨道，按需托管 qBittorrent / aria2 / Transmission / 迅雷）</sub>
     </td>
   </tr>
   <tr>
     <td align="center" colspan="2">
       <img src="docs/screenshots/login.png" alt="KoraFS 登录界面" width="68%" />
-      <br /><sub>登录页（支持精密居中 / 双栏工作台 / 极简卡片 / 极简时钟 / 无框留白 5 种风格与品牌徽标定制）</sub>
+      <br /><sub>登录页（透雾毛玻璃卡片与柔光氛围背景，支持 5 种风格与品牌徽标定制）</sub>
     </td>
   </tr>
 </table>
@@ -58,17 +58,21 @@ KoraFS 是一款面向 VPS、自托管服务器与家用 NAS 的**单二进制�
 
 <table>
   <tr>
-    <td align="center" width="33.3%">
-      <img src="docs/screenshots/mobile.png" alt="KoraFS 移动端文件管理" width="240" />
-      <br /><sub>移动端主界面（顶栏常驻搜索、触控宫格、安全区与软键盘避让）</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile.png" alt="KoraFS 移动端文件管理（深色透明主题）" width="210" />
+      <br /><sub>移动端 · 碳墨深空<br />（多格式缩略图与视频角标）</sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screenshots/mobile-settings.png" alt="KoraFS 移动端设置中心" width="240" />
-      <br /><sub>移动端设置中心（横向锚点导航与独立二级抽屉）</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile-light.png" alt="KoraFS 移动端文件管理（浅色透明主题）" width="210" />
+      <br /><sub>移动端 · 素瓷净白<br />（浅色磨砂透雾与常驻搜索）</sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screenshots/mobile-downloader.png" alt="KoraFS 移动端离线下载" width="240" />
-      <br /><sub>移动端离线下载（单行状态筛选与全屏任务管理）</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile-settings.png" alt="KoraFS 移动端设置中心" width="210" />
+      <br /><sub>移动端 · 设置中心<br />（6 套透明主题与透明度滑块）</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile-downloader.png" alt="KoraFS 移动端离线下载" width="210" />
+      <br /><sub>移动端 · 离线下载<br />（多引擎筛选与毛玻璃任务卡）</sub>
     </td>
   </tr>
 </table>

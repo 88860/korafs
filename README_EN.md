@@ -21,35 +21,35 @@ KoraFS is a **single-binary self-hosted private cloud** built with Rust and Svel
 
 ## Interface Preview
 
-Crafted with a refined minimalist visual system featuring a sticky frosted-glass toolbar, **6 built-in dark & light enterprise themes** (*Carbon Dark*, *Porcelain Light*, *Obsidian Ember*, *Slate Mist*, *Graphite Indigo*, *Warm Linen*), custom wallpapers with a unified frosted-glass opacity slider, and **5 login page styles**.
+Crafted with a refined minimalist frosted-glass visual system where all **6 built-in dark & light enterprise themes** (*Carbon Dark*, *Porcelain Light*, *Obsidian Ember*, *Slate Mist*, *Graphite Indigo*, *Warm Linen*) feature **native frosted-glass translucency and soft ambient backdrops out of the box**, paired with custom wallpapers, a live global glass opacity slider, and **5 login page styles**.
 
 ### Desktop
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/files.png" alt="KoraFS Desktop File Manager (Carbon Dark)" />
-      <br /><sub>Desktop · Carbon Dark (sticky toolbar, folder item/size stats, grid/list toggle & disk pill)</sub>
+      <img src="docs/screenshots/files.png" alt="KoraFS Desktop File Manager (Carbon Dark Translucent Grid)" />
+      <br /><sub>Desktop · Carbon Dark (frosted-glass grid tiles, live photo/video thumbnails with play badges, rich file icons & folder stats)</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/files-light.png" alt="KoraFS Desktop File Manager (Porcelain Light)" />
-      <br /><sub>Desktop · Porcelain Light (crisp neutral hierarchy, live search & automatic thumbnails)</sub>
+      <img src="docs/screenshots/files-light.png" alt="KoraFS Desktop File Manager (Porcelain Light Translucent Grid)" />
+      <br /><sub>Desktop · Porcelain Light (airy frosted glass over soft ambient gradients, live search, multi-format thumbnails & disk pill)</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings.png" alt="KoraFS Desktop Settings Center" />
-      <br /><sub>Settings Center (scroll-spy sidebar, fixed-height summary cards, 2nd-level drawers & line-art avatars)</sub>
+      <br /><sub>Settings Center (6 translucent theme presets, real-time glass opacity slider, scroll-spy sidebar & 2nd-level drawers)</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/downloader.png" alt="KoraFS Desktop Offline Downloader Console" />
-      <br /><sub>Offline Downloader (zero-CLS filter rail; on-demand qBittorrent / aria2 / Transmission / Xunlei)</sub>
+      <br /><sub>Offline Downloader (frosted task cards & zero-CLS filter rail; on-demand qBittorrent / aria2 / Transmission / Xunlei)</sub>
     </td>
   </tr>
   <tr>
     <td align="center" colspan="2">
       <img src="docs/screenshots/login.png" alt="KoraFS Login Screen" width="68%" />
-      <br /><sub>Sign-In (5 selectable styles: Focused Card, Split Workspace, Elevated Sheet, Studio Clock & Borderless with custom branding)</sub>
+      <br /><sub>Sign-In (frosted-glass card over ambient backdrop; 5 selectable styles & custom brand icon support)</sub>
     </td>
   </tr>
 </table>
@@ -58,17 +58,21 @@ Crafted with a refined minimalist visual system featuring a sticky frosted-glass
 
 <table>
   <tr>
-    <td align="center" width="33.3%">
-      <img src="docs/screenshots/mobile.png" alt="KoraFS Mobile File Manager" width="240" />
-      <br /><sub>Mobile File Browser (sticky search bar, touch grid, safe-area & soft-keyboard protection)</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile.png" alt="KoraFS Mobile File Manager (Dark Translucent)" width="210" />
+      <br /><sub>Mobile · Carbon Dark<br />(multi-file thumbnails & video badges)</sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screenshots/mobile-settings.png" alt="KoraFS Mobile Settings Center" width="240" />
-      <br /><sub>Mobile Settings Center (horizontal section rail & dedicated secondary drawers)</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile-light.png" alt="KoraFS Mobile File Manager (Light Translucent)" width="210" />
+      <br /><sub>Mobile · Porcelain Light<br />(light frosted glass & sticky search)</sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screenshots/mobile-downloader.png" alt="KoraFS Mobile Offline Downloader" width="240" />
-      <br /><sub>Mobile Offline Downloader (single-row filter rail & full-screen task management)</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile-settings.png" alt="KoraFS Mobile Settings Center" width="210" />
+      <br /><sub>Mobile · Settings<br />(6 translucent themes & opacity slider)</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/mobile-downloader.png" alt="KoraFS Mobile Offline Downloader" width="210" />
+      <br /><sub>Mobile · Downloader<br />(multi-engine pills & frosted cards)</sub>
     </td>
   </tr>
 </table>
