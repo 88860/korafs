@@ -66,6 +66,8 @@
   let localSubInput: HTMLInputElement;
   let stageWidth = $state(0);
   let stageHeight = $state(0);
+  let lockedStageH = 0;
+  let imeLockedHeight = $state(0);
   let footerHeight = $state(0);
   let videoNaturalW = $state(0);
   let videoNaturalH = $state(0);
@@ -304,7 +306,7 @@
   });
   const bufferedPct = $derived(totalDuration > 0 ? Math.min(100, Math.max(0, (bufferedSec / totalDuration) * 100)) : 0);
 
-  // 字幕始终锚定在真实视频画面底部安全区（兼容竖屏黑边、超宽屏、4:3 柱状黑边、横屏与控制栏避让）
+  // 字幕严格锚定在真实视频画面底部安全基线（以 top 像素固定，绝不随控制栏显隐或输入法弹出而跑位）
   const subtitleLayout = $derived.by(() => {
     const sw = stageWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280);
     const sh = stageHeight || (typeof window !== 'undefined' ? window.innerHeight : 720);
@@ -313,7 +315,7 @@
 
     let renderedW = sw;
     let renderedH = sh;
-    let letterboxBottom = 0;
+    let videoBottom = sh;
     let sideInset = 0;
 
     if (videoFit === 'contain' && vw > 0 && vh > 0 && sw > 0 && sh > 0) {
@@ -322,24 +324,24 @@
       if (vAspect > sAspect) {
         renderedW = sw;
         renderedH = sw / vAspect;
-        letterboxBottom = Math.max(0, (sh - renderedH) / 2);
+        const videoTop = Math.max(0, (sh - renderedH) / 2);
+        videoBottom = videoTop + renderedH;
       } else {
         renderedH = sh;
         renderedW = sh * vAspect;
+        videoBottom = sh;
         sideInset = Math.max(0, (sw - renderedW) / 2);
       }
     }
 
-    const insetFromVideoBottom = Math.round(Math.max(10, Math.min(40, renderedH * 0.055)));
-    const anchoredBottom = Math.round(letterboxBottom + insetFromVideoBottom);
-    const controlsClearance = Math.round(Math.max(footerHeight > 0 ? footerHeight + 10 : 96, 84));
-    const bottomPx = controlsVisible && !isLocked ? Math.max(anchoredBottom, controlsClearance) : anchoredBottom;
-    const baseFontPx = Math.max(13, Math.min(24, Math.min(renderedW * 0.034, renderedH * 0.048)));
+    const insetFromVideoBottom = Math.round(Math.max(12, Math.min(44, renderedH * 0.055)));
+    const baselineY = Math.max(48, Math.min(sh - 12, Math.round(videoBottom - insetFromVideoBottom)));
+    const baseFontPx = Math.max(14, Math.min(26, Math.min(renderedW * 0.036, renderedH * 0.05)));
     const fontSizePx = Math.round(baseFontPx * subScale * 10) / 10;
 
     return {
-      bottomPx,
-      sideInsetPx: Math.round(sideInset + 12),
+      baselineY,
+      sideInsetPx: Math.round(sideInset + 16),
       fontSizePx,
     };
   });
@@ -522,41 +524,6 @@
       }
       autoNextCountdown -= 1;
     }, 1000);
-  }
-
-  function captureScreenshot() {
-    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) {
-      showToast(appStore.t('player.screenshotFailed'));
-      return;
-    }
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = videoEl.videoWidth;
-      canvas.height = videoEl.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('no-ctx');
-      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-      const baseStem = displayName.replace(/\.[^.]+$/, '') || 'frame';
-      const sec = Math.max(0, Math.floor(getCurrentAbsSec()));
-      const stamp = `${String(Math.floor(sec / 60)).padStart(2, '0')}m${String(sec % 60).padStart(2, '0')}s`;
-      canvas.toBlob((blob) => {
-        if (!blob) {
-          showToast(appStore.t('player.screenshotFailed'));
-          return;
-        }
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${baseStem}_${stamp}.png`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        showToast(appStore.t('player.screenshotSaved'));
-      }, 'image/png');
-    } catch {
-      showToast(appStore.t('player.screenshotFailed'));
-    }
   }
 
   function stepFrame(dir: -1 | 1) {
@@ -1682,18 +1649,62 @@
     }
   }
 
-  function syncVideoGeometry() {
+  function syncVideoGeometry(forceUnlock = false) {
     if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
       videoNaturalW = videoEl.videoWidth;
       videoNaturalH = videoEl.videoHeight;
     }
     if (playerRoot) {
-      stageWidth = playerRoot.clientWidth;
-      stageHeight = playerRoot.clientHeight;
+      const w = playerRoot.clientWidth;
+      const h = playerRoot.clientHeight;
+      const kbOpenAttr = typeof document !== 'undefined' && document.documentElement.dataset.kbOpen === '1';
+      const activeEditable = typeof document !== 'undefined' && isEditableTarget(document.activeElement);
+      const sameWidth = stageWidth > 0 && Math.abs(w - stageWidth) < 8;
+      const heightDropped = lockedStageH > 0 && lockedStageH - h >= 120;
+      const isCoarse = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+      const isImeShrink = !forceUnlock && sameWidth && heightDropped && (kbOpenAttr || activeEditable || isCoarse);
+
+      if (isImeShrink) {
+        if (imeLockedHeight === 0 && lockedStageH > 0) {
+          imeLockedHeight = lockedStageH;
+        }
+      } else {
+        // 横竖屏切换或非键盘缩放时解除锁定并同步最新舞台几何
+        if (forceUnlock || !sameWidth || !activeEditable) {
+          if (imeLockedHeight !== 0 && (!activeEditable || !sameWidth || forceUnlock)) {
+            imeLockedHeight = 0;
+          }
+          stageWidth = w;
+          stageHeight = h;
+          lockedStageH = h;
+        }
+      }
     }
     if (footerEl) {
       footerHeight = footerEl.offsetHeight;
     }
+  }
+
+  function onStageFocusIn(e: FocusEvent) {
+    if (!isEditableTarget(e.target)) return;
+    const isCoarse = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    if (!isCoarse) return;
+    const h = lockedStageH || stageHeight || playerRoot?.clientHeight || window.innerHeight;
+    if (h > 0) {
+      lockedStageH = h;
+      imeLockedHeight = h;
+    }
+  }
+
+  function onStageFocusOut(e: FocusEvent) {
+    if (!isEditableTarget(e.target)) return;
+    setTimeout(() => {
+      if (isDestroyed) return;
+      if (!isEditableTarget(document.activeElement)) {
+        imeLockedHeight = 0;
+        syncVideoGeometry(true);
+      }
+    }, 180);
   }
 
   function onVideoLoadedMetadata() {
@@ -2369,9 +2380,6 @@
     } else if (e.key === 'PageUp' && prevMediaItem) {
       e.preventDefault();
       switchEpisode(prevMediaItem);
-    } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      captureScreenshot();
     } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       showStats = !showStats;
@@ -2397,6 +2405,8 @@
   function onFullscreenChange() {
     const doc = document as any;
     isFullscreen = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+    imeLockedHeight = 0;
+    requestAnimationFrame(() => syncVideoGeometry(true));
   }
 
   function onWindowBlur() {
@@ -2431,15 +2441,27 @@
       }
     }, 1000);
 
-    syncVideoGeometry();
+    syncVideoGeometry(true);
     if (typeof ResizeObserver !== 'undefined' && playerRoot) {
       stageResizeObserver = new ResizeObserver(() => syncVideoGeometry());
       stageResizeObserver.observe(playerRoot);
     }
-    window.addEventListener('resize', syncVideoGeometry);
+    window.addEventListener('resize', onWindowResize);
+    window.addEventListener('orientationchange', onOrientationReset);
 
     void initPlayback(0);
   });
+
+  function onWindowResize() {
+    syncVideoGeometry();
+  }
+
+  function onOrientationReset() {
+    imeLockedHeight = 0;
+    setTimeout(() => {
+      if (!isDestroyed) syncVideoGeometry(true);
+    }, 150);
+  }
 
   $effect(() => {
     const key = `${mount}\0${path}`;
@@ -2473,7 +2495,8 @@
       stageResizeObserver.disconnect();
       stageResizeObserver = null;
     }
-    window.removeEventListener('resize', syncVideoGeometry);
+    window.removeEventListener('resize', onWindowResize);
+    window.removeEventListener('orientationchange', onOrientationReset);
     try {
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         for (const act of ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'seekto'] as const) {
@@ -2508,8 +2531,10 @@
     touchSwipeScrubbing = false;
     touchSwipePreviewSec = null;
   }}
-  class="cinema-root k-overlay-in fixed inset-0 z-[75] overflow-hidden bg-[#0F0F10] text-white select-none"
-  style="-webkit-touch-callout: none; -webkit-user-select: none; user-select: none;"
+  onfocusin={onStageFocusIn}
+  onfocusout={onStageFocusOut}
+  class="cinema-root k-overlay-in fixed inset-x-0 top-0 z-[75] overflow-hidden bg-[#0F0F10] text-white select-none {imeLockedHeight > 0 ? '' : 'bottom-0'}"
+  style="{imeLockedHeight > 0 ? `height: ${imeLockedHeight}px;` : ''} -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;"
 >
   <!-- 视频主画面 -->
   <!-- svelte-ignore a11y_media_has_caption -->
@@ -2521,7 +2546,7 @@
     {...({ 'webkit-playsinline': 'true', 'x5-playsinline': 'true', 'x5-video-player-type': 'h5-page', 'x5-video-player-fullscreen': 'true' } as Record<string, string>)}
     ontimeupdate={onVideoTimeUpdate}
     onloadedmetadata={onVideoLoadedMetadata}
-    onresize={syncVideoGeometry}
+    onresize={() => syncVideoGeometry()}
     oncanplay={onVideoCanPlay}
     onplaying={onVideoPlaying}
     onpause={onVideoPause}
@@ -2550,16 +2575,17 @@
     ondblclick={onStageDoubleClick}
   ></div>
 
-  <!-- 自研影院字幕渲染层（精确锚定真实视频画面底部，PC/移动端竖横屏均居中对齐且自动避让控制栏） -->
+  <!-- 自研无框影院字幕渲染层（以 top 绝对像素严格锚定真实视频画面底部安全基线，完全免疫输入法与控制栏抖动） -->
   {#if subEnabled && activeCueLines.length > 0}
     <div
-      class="pointer-events-none absolute z-20 flex flex-col items-center gap-1 text-center transition-[bottom] duration-200"
-      style="bottom: max({subtitleLayout.bottomPx}px, calc(env(safe-area-inset-bottom) + 12px)); left: {subtitleLayout.sideInsetPx}px; right: {subtitleLayout.sideInsetPx}px;"
+      data-cinema-subtitles="true"
+      class="pointer-events-none absolute z-20 flex flex-col items-center gap-0.5 text-center"
+      style="top: {subtitleLayout.baselineY}px; left: {subtitleLayout.sideInsetPx}px; right: {subtitleLayout.sideInsetPx}px; transform: translateY(-100%);"
     >
       {#each activeCueLines as line}
         <div
-          class="max-w-[94%] rounded-md bg-black/58 px-2.5 py-0.5 leading-snug font-medium text-white backdrop-blur-[2px]"
-          style="font-size: {subtitleLayout.fontSizePx}px; text-shadow: 0 1px 4px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,0.9);"
+          class="cinema-sub-line max-w-[94%] leading-snug font-semibold text-white"
+          style="font-size: {subtitleLayout.fontSizePx}px;"
         >
           {line}
         </div>
@@ -2734,17 +2760,6 @@
                 <span>{skipIntervalSec}s</span>
                 <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 opacity-70" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6" /></svg>
               </span>
-            </button>
-            <button
-              type="button"
-              onclick={() => {
-                closeMenus();
-                captureScreenshot();
-              }}
-              class="flex w-full items-center justify-between rounded-lg px-2 py-1.5 transition hover:bg-white/10"
-            >
-              <span class="text-white/90">{appStore.t('player.screenshotBtn')}</span>
-              <span class="font-mono text-[11px] text-white/50">S</span>
             </button>
             <button
               type="button"
@@ -3078,7 +3093,7 @@
     </div>
   {/if}
 
-  <!-- 底部影院控制栏（全宽红白进度条 + 左下核心播放 + 右下锁屏/画中画/全屏） -->
+  <!-- 底部影院控制栏（全宽极细进度条 + 高度严格对齐的单行核心控制栏） -->
   {#if !isLocked}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <footer
@@ -3088,11 +3103,11 @@
       onpointerdown={(e) => e.stopPropagation()}
       onpointerup={(e) => e.stopPropagation()}
       onclick={(e) => e.stopPropagation()}
-      class="cinema-bottom-grad pointer-events-none absolute inset-x-0 bottom-0 z-30 flex flex-col gap-1.5 px-3 pt-10 pb-3 transition-all duration-200 sm:gap-2 sm:px-6 sm:pt-12 sm:pb-5 {controlsVisible ? 'visible opacity-100' : 'invisible opacity-0'}"
+      class="cinema-bottom-grad pointer-events-none absolute inset-x-0 bottom-0 z-30 flex flex-col gap-1 px-3 pt-8 pb-3 transition-all duration-200 sm:gap-1.5 sm:px-6 sm:pt-10 sm:pb-4 {controlsVisible ? 'visible opacity-100' : 'invisible opacity-0'}"
       style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); padding-left: max(0.75rem, env(safe-area-inset-left)); padding-right: max(0.75rem, env(safe-area-inset-right));"
     >
-      <!-- 全宽极细进度条行（默认鲜红 #E50914，悬停变亮白 + 顶部时间预览气泡） -->
-      <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} flex items-center gap-2.5 sm:gap-3">
+      <!-- 全宽极细进度条行（100% 满宽，更精准拖拽与预览） -->
+      <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} flex w-full items-center">
         <div
           bind:this={progressBarEl}
           onpointerenter={(e) => {
@@ -3166,18 +3181,12 @@
             ></div>
           </div>
         </div>
-
-        <div class="cinema-time flex shrink-0 items-center font-mono leading-none font-medium text-white/85 tabular-nums">
-          <span>{fmtClock(displayCurrentSec)}</span>
-          <span class="mx-1 text-white/40">/</span>
-          <span class="text-white/65">{fmtClock(totalDuration)}</span>
-        </div>
       </div>
 
-      <!-- 底部按钮行（PC/移动端自适应按键尺寸与触摸热区） -->
-      <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} flex items-center justify-between gap-1.5 sm:gap-2">
-        <!-- 左下角：播放/暂停 + 后退 + 前进 + 音量（移动端单点静音，桌面端悬停平滑展开滑块） -->
-        <div class="flex items-center gap-0.5 sm:gap-1.5">
+      <!-- 底部单行控制栏（所有图标、音量容器、时间读数与倍速胶囊严格等高对齐 --cinema-btn） -->
+      <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} cinema-controls-row flex items-center justify-between gap-2">
+        <!-- 左下角：上一集/播放暂停/下一集 + 音量 + 内联时间读数 -->
+        <div class="flex h-full min-w-0 items-center gap-0.5 sm:gap-1">
           {#if playlist.length > 1 && onSelectMedia}
             <button
               type="button"
@@ -3185,7 +3194,7 @@
               onclick={() => switchEpisode(prevMediaItem)}
               title={`${appStore.t('player.prevEp')} (Shift+P)`}
               aria-label={appStore.t('player.prevEp')}
-              class="cinema-icon-btn text-white/90 disabled:opacity-30"
+              class="cinema-icon-btn shrink-0 text-white/90 disabled:opacity-30"
             >
               <svg viewBox="0 0 24 24" class="cinema-svg" fill="currentColor">
                 <rect x="5" y="6" width="2.2" height="12" rx="1" />
@@ -3196,7 +3205,7 @@
           <button
             type="button"
             onclick={togglePlay}
-            class="cinema-icon-btn relative text-white"
+            class="cinema-icon-btn relative shrink-0 text-white"
             aria-label={appStore.lang === 'en' ? 'Play or Pause' : appStore.lang === 'zh-tw' ? '播放或暫停' : '播放或暂停'}
           >
             <span class="cinema-play-svg relative block">
@@ -3224,7 +3233,7 @@
               onclick={() => switchEpisode(nextMediaItem)}
               title={`${appStore.t('player.nextEp')} (Shift+N)`}
               aria-label={appStore.t('player.nextEp')}
-              class="cinema-icon-btn text-white/90 disabled:opacity-30"
+              class="cinema-icon-btn shrink-0 text-white/90 disabled:opacity-30"
             >
               <svg viewBox="0 0 24 24" class="cinema-svg" fill="currentColor">
                 <rect x="16.8" y="6" width="2.2" height="12" rx="1" />
@@ -3233,55 +3242,11 @@
             </button>
           {/if}
 
-          <button
-            type="button"
-            onclick={() => stepSeek(-skipIntervalSec, 'left')}
-            title="-{skipIntervalSec}s"
-            class="cinema-icon-btn relative text-white/90"
-          >
-            <svg viewBox="0 0 24 24" class="cinema-svg" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" />
-              <text
-                x="12"
-                y="12.6"
-                text-anchor="middle"
-                dominant-baseline="central"
-                fill="currentColor"
-                stroke="none"
-                font-size="7.4"
-                font-weight="700"
-                font-family="ui-sans-serif, system-ui, -apple-system, sans-serif"
-              >{skipIntervalSec}</text>
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            onclick={() => stepSeek(skipIntervalSec, 'right')}
-            title="+{skipIntervalSec}s"
-            class="cinema-icon-btn relative text-white/90"
-          >
-            <svg viewBox="0 0 24 24" class="cinema-svg" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" />
-              <text
-                x="12"
-                y="12.6"
-                text-anchor="middle"
-                dominant-baseline="central"
-                fill="currentColor"
-                stroke="none"
-                font-size="7.4"
-                font-weight="700"
-                font-family="ui-sans-serif, system-ui, -apple-system, sans-serif"
-              >{skipIntervalSec}</text>
-            </svg>
-          </button>
-
           <!-- 音量按钮 + 桌面悬停横向展开白色音量条 -->
           <div
             onpointerenter={() => (volumeHover = true)}
             onpointerleave={() => (volumeHover = false)}
-            class="flex items-center gap-1 rounded-full transition sm:gap-1.5 sm:pr-1 {volumeHover ? 'sm:bg-white/10 sm:pr-3' : ''}"
+            class="flex h-full shrink-0 items-center gap-1 rounded-full transition sm:gap-1.5 {volumeHover ? 'sm:bg-white/10 sm:pr-3' : ''}"
           >
             <button
               type="button"
@@ -3313,10 +3278,26 @@
               />
             </div>
           </div>
+
+          <!-- 居中对齐时间读数 -->
+          <div class="cinema-time flex h-full shrink-0 items-center pl-1.5 font-mono leading-none font-medium text-white/90 tabular-nums sm:pl-2">
+            <span>{fmtClock(displayCurrentSec)}</span>
+            <span class="mx-1 text-white/40">/</span>
+            <span class="text-white/60">{fmtClock(totalDuration)}</span>
+          </div>
         </div>
 
-        <!-- 右下角：锁屏 + 画中画 + 全屏 -->
-        <div class="flex items-center gap-0.5 sm:gap-1.5">
+        <!-- 右下角：非 1× 倍速指示 + 锁屏 + 画中画 + 全屏 -->
+        <div class="flex h-full shrink-0 items-center gap-0.5 sm:gap-1">
+          {#if playbackRate !== 1}
+            <button
+              type="button"
+              onclick={() => { openMenu = 'quality'; subMenu = 'speed'; }}
+              title={appStore.t('player.speedTitle')}
+              class="inline-flex h-7 items-center justify-center rounded-full border border-white/15 bg-white/12 px-2.5 text-[11px] leading-none font-semibold text-white tabular-nums transition hover:bg-white/22"
+            >{playbackRate}×</button>
+          {/if}
+
           <button
             type="button"
             onclick={() => {
@@ -3518,7 +3499,7 @@
           <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scFrame')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">, / .</kbd></div>
           <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scVolume')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">↑ / ↓ · Wheel · M</kbd></div>
           <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scScreen')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">F / P / A</kbd></div>
-          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scTools')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">C / S / I</kbd></div>
+          <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scTools')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">C / I</kbd></div>
           {#if playlist.length > 1}
             <div class="flex items-center justify-between py-1.5"><span class="text-white/75">{appStore.t('player.scPlaylist')}</span><kbd class="rounded bg-white/12 px-1.5 py-0.5 font-mono text-[11px]">Shift+P / Shift+N</kbd></div>
           {/if}
@@ -3608,16 +3589,16 @@
 </div>
 
 <style>
-  /* 自适应按键与图标尺寸系统（固定暗黑影院原生风格，PC/平板/手机竖横屏全场景平滑缩放） */
+  /* 自适应按键与图标尺寸系统（顶栏与底栏严格等高对齐，PC/平板/手机竖横屏全场景平滑缩放） */
   .cinema-root {
-    --cinema-btn: clamp(36px, 4.2vmin, 44px);
-    --cinema-svg: clamp(18px, 2.15vmin, 22px);
-    --cinema-play-svg: clamp(21px, 2.6vmin, 26px);
-    --cinema-pill-h: clamp(34px, 3.8vmin, 38px);
+    --cinema-btn: clamp(36px, 4vmin, 40px);
+    --cinema-svg: clamp(18px, 2.05vmin, 21px);
+    --cinema-play-svg: clamp(20px, 2.4vmin, 24px);
+    --cinema-pill-h: var(--cinema-btn);
     --cinema-pill-svg: clamp(15px, 1.8vmin, 17px);
     --cinema-title-size: clamp(13px, 1.65vmin, 16px);
-    --cinema-time-size: clamp(11px, 1.3vmin, 13px);
-    --cinema-bar-hit: 24px;
+    --cinema-time-size: clamp(11.5px, 1.3vmin, 13px);
+    --cinema-bar-hit: 20px;
     --cinema-center-btn: clamp(54px, 7vmin, 66px);
     --cinema-center-svg: clamp(20px, 2.6vmin, 25px);
     --cinema-spinner: clamp(28px, 3.6vmin, 34px);
@@ -3626,14 +3607,14 @@
   /* 窄屏手机竖屏：保持舒适触摸热区同时防止底栏拥挤 */
   @media (max-width: 639px) {
     .cinema-root {
-      --cinema-btn: 38px;
+      --cinema-btn: 36px;
       --cinema-svg: 19px;
-      --cinema-play-svg: 22px;
+      --cinema-play-svg: 21px;
       --cinema-pill-h: 36px;
       --cinema-pill-svg: 17px;
       --cinema-title-size: 14px;
-      --cinema-time-size: 11px;
-      --cinema-bar-hit: 32px;
+      --cinema-time-size: 11.5px;
+      --cinema-bar-hit: 26px;
       --cinema-center-btn: 54px;
       --cinema-center-svg: 20px;
       --cinema-spinner: 28px;
@@ -3645,12 +3626,12 @@
     .cinema-root {
       --cinema-btn: 34px;
       --cinema-svg: 18px;
-      --cinema-play-svg: 21px;
-      --cinema-pill-h: 32px;
+      --cinema-play-svg: 20px;
+      --cinema-pill-h: 34px;
       --cinema-pill-svg: 15px;
       --cinema-title-size: 13px;
       --cinema-time-size: 11px;
-      --cinema-bar-hit: 28px;
+      --cinema-bar-hit: 24px;
       --cinema-center-btn: 48px;
       --cinema-center-svg: 19px;
       --cinema-spinner: 26px;
@@ -3660,10 +3641,10 @@
   /* 大屏 PC / 2K / 4K：按键与图标随影院视口优雅放大 */
   @media (min-width: 1440px) and (min-height: 820px) {
     .cinema-root {
-      --cinema-btn: 46px;
-      --cinema-svg: 23px;
-      --cinema-play-svg: 27px;
-      --cinema-pill-h: 40px;
+      --cinema-btn: 42px;
+      --cinema-svg: 22px;
+      --cinema-play-svg: 25px;
+      --cinema-pill-h: 42px;
       --cinema-pill-svg: 18px;
       --cinema-title-size: 17px;
       --cinema-time-size: 13px;
@@ -3671,6 +3652,19 @@
       --cinema-center-svg: 26px;
       --cinema-spinner: 36px;
     }
+  }
+
+  .cinema-controls-row {
+    height: var(--cinema-btn);
+  }
+
+  .cinema-sub-line {
+    paint-order: stroke fill;
+    -webkit-text-stroke: 0.75px rgba(0, 0, 0, 0.88);
+    text-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.96),
+      0 0 6px rgba(0, 0, 0, 0.82),
+      0 2px 10px rgba(0, 0, 0, 0.72);
   }
 
   .cinema-icon-btn {
