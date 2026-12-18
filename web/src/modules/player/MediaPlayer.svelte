@@ -136,6 +136,7 @@
   let autoNextCountdown = $state<number | null>(null);
   let autoNextTimer: ReturnType<typeof setInterval> | null = null;
   let pendingDirectSeekSec = 0;
+  let initInFlight = false;
 
   // 进度条悬停、拖拽与缩略图预览（支持鼠标悬停、拖拽及 PC 键盘左右键快进预览）
   let isHoveringBar = $state(false);
@@ -838,6 +839,12 @@
   function seekAbsoluteSec(targetSec: number) {
     if (!videoEl) return;
     const clamped = clampAbsSec(targetSec);
+    if (initInFlight) {
+      pendingDirectSeekSec = 0;
+      currentSec = clamped;
+      void initPlayback(clamped, { skipResume: true });
+      return;
+    }
     if (usingHls) {
       const localTarget = clamped - hlsBaseSec;
       const vidDur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
@@ -847,12 +854,46 @@
         currentSec = clamped;
       } else {
         currentSec = clamped;
-        void initPlayback(clamped);
+        void initPlayback(clamped, { skipResume: true });
       }
     } else {
-      videoEl.currentTime = clamped;
-      currentSec = clamped;
+      if (videoEl.readyState < 1) {
+        pendingDirectSeekSec = clamped;
+        currentSec = clamped;
+      } else {
+        pendingDirectSeekSec = 0;
+        videoEl.currentTime = clamped;
+        currentSec = clamped;
+      }
     }
+  }
+
+  function restartFromBeginning() {
+    if (resumeBannerTimer) {
+      clearTimeout(resumeBannerTimer);
+      resumeBannerTimer = null;
+    }
+    resumeBanner = null;
+    pendingDirectSeekSec = 0;
+    persistResumeProgress(true);
+    currentSec = 0;
+
+    if (initInFlight || (usingHls && hlsBaseSec > 0) || !videoEl || !videoEl.src) {
+      void initPlayback(0, { skipResume: true });
+      return;
+    }
+
+    if (videoEl.readyState >= 1) {
+      try {
+        videoEl.currentTime = 0;
+      } catch {}
+    }
+    currentSec = 0;
+    if (videoEl.paused) {
+      const p = videoEl.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+    revealControls(true);
   }
 
   function togglePlay() {
@@ -1382,9 +1423,11 @@
     startSec = effectiveStartSec;
     abortPendingThumbs();
     const myGen = ++playGeneration;
+    initInFlight = true;
+    pendingDirectSeekSec = 0;
     loadError = '';
     isBufferingLoad = true;
-    if (startSec > 0) currentSec = startSec;
+    currentSec = startSec;
     const initExt = (path.split('.').pop() || '').trim().toUpperCase();
     if (!probedContainer && initExt && initExt.length <= 6) probedContainer = initExt;
     hasPlayedOnce = false;
@@ -1663,6 +1706,7 @@
         void applyActiveSubtitle();
       }
 
+      if (myGen === playGeneration) initInFlight = false;
       const p = videoEl.play();
       if (p && typeof p.catch === 'function') {
         p.catch((err: any) => {
@@ -1675,6 +1719,7 @@
       }
     } catch (err: unknown) {
       if (myGen !== playGeneration) return;
+      initInFlight = false;
       loadError = (err instanceof Error ? err.message : '') || appStore.t('player.loadFailed');
       isBufferingLoad = false;
       stopBufferTicker();
@@ -2950,10 +2995,19 @@
               <button
                 type="button"
                 onclick={() => { setSpeed(r); subMenu = 'root'; }}
-                class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {playbackRate === r ? 'bg-white/12 font-semibold text-white' : 'text-white/75'}"
+                class="flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition hover:bg-white/10 {playbackRate === r ? 'bg-white/12 font-semibold text-white' : 'text-white/75'}"
               >
-                <span class="tabular-nums">{r === 1 ? appStore.t('player.speedNormal') : `${r}×`}</span>
-                {#if playbackRate === r}<span class="text-white">✓</span>{/if}
+                <span class="flex items-center gap-2">
+                  <span class="w-[3.4rem] text-left font-mono text-[13px] tracking-tight tabular-nums">{r.toFixed(2)}×</span>
+                  {#if r === 1}
+                    <span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] leading-none font-normal text-white/60">{appStore.t('player.speedNormal')}</span>
+                  {/if}
+                </span>
+                <span class="flex w-4 shrink-0 items-center justify-center text-white">
+                  {#if playbackRate === r}
+                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7" /></svg>
+                  {/if}
+                </span>
               </button>
             {/each}
           </div>
@@ -2971,10 +3025,14 @@
               <button
                 type="button"
                 onclick={() => { skipIntervalSec = s; savePlayerPrefs(); subMenu = 'root'; }}
-                class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {skipIntervalSec === s ? 'bg-white/12 font-semibold text-white' : 'text-white/75'}"
+                class="flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition hover:bg-white/10 {skipIntervalSec === s ? 'bg-white/12 font-semibold text-white' : 'text-white/75'}"
               >
-                <span class="tabular-nums">{s}s</span>
-                {#if skipIntervalSec === s}<span class="text-white">✓</span>{/if}
+                <span class="font-mono text-[13px] tabular-nums">{s}s</span>
+                <span class="flex w-4 shrink-0 items-center justify-center text-white">
+                  {#if skipIntervalSec === s}
+                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7" /></svg>
+                  {/if}
+                </span>
               </button>
             {/each}
           </div>
@@ -3617,11 +3675,7 @@
       <span class="min-w-0 truncate tabular-nums text-white/85">{appStore.t('player.resumedFrom', { time: fmtClock(resumeBanner.sec) })}</span>
       <button
         type="button"
-        onclick={() => {
-          resumeBanner = null;
-          persistResumeProgress(true);
-          seekAbsoluteSec(0);
-        }}
+        onclick={restartFromBeginning}
         class="shrink-0 rounded-full bg-white/15 px-2.5 py-0.5 font-medium text-white transition hover:bg-white/25"
       >{appStore.t('player.restartFromZero')}</button>
       <button
