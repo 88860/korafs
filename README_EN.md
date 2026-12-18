@@ -29,7 +29,7 @@ Crafted with a refined minimalist frosted-glass visual system where all **6 buil
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/files.png" alt="KoraFS Desktop File Manager (Carbon Dark Translucent Grid)" />
-      <br /><sub>Desktop · Carbon Dark (frosted-glass grid tiles, live photo/video thumbnails with play badges, rich file icons & folder stats)</sub>
+      <br /><sub>Desktop · Carbon Dark (borderless grid over ambient glow, frosted chrome, live photo/video thumbnails with centered play medallions)</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/files-light.png" alt="KoraFS Desktop File Manager (Porcelain Light Translucent Grid)" />

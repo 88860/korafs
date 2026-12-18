@@ -29,7 +29,7 @@ KoraFS 是一款面向 VPS、自托管服务器与家用 NAS 的**单二进制�
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/files.png" alt="KoraFS PC 端文件管理（碳墨深空 · 毛玻璃多文件预览）" />
-      <br /><sub>桌面端主界面 · 碳墨深空（默认毛玻璃卡片、图片/视频缩略图与播放角标、全格式文档图标及文件夹统计）</sub>
+      <br /><sub>桌面端主界面 · 碳墨深空（默认柔光透雾主题、无框极简宫格、图片/视频缩略图与居中播放圆标、全格式图标）</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/files-light.png" alt="KoraFS PC 端文件管理（素瓷净白 · 毛玻璃多文件预览）" />
@@ -60,7 +60,7 @@ KoraFS 是一款面向 VPS、自托管服务器与家用 NAS 的**单二进制�
   <tr>
     <td align="center" width="25%">
       <img src="docs/screenshots/mobile.png" alt="KoraFS 移动端文件管理（深色透明主题）" width="210" />
-      <br /><sub>移动端 · 碳墨深空<br />（多格式缩略图与视频角标）</sub>
+      <br /><sub>移动端 · 碳墨深空<br />（多格式缩略图与居中播放圆标）</sub>
     </td>
     <td align="center" width="25%">
       <img src="docs/screenshots/mobile-light.png" alt="KoraFS 移动端文件管理（浅色透明主题）" width="210" />
