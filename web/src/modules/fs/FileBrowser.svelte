@@ -2729,8 +2729,8 @@
                 class="absolute inset-0 h-full w-full rounded-xl bg-black/15 object-cover"
               />
               {#if isVideo(entry)}
-                <span class="pointer-events-none absolute right-1 bottom-1 z-[2] flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white shadow-xs backdrop-blur-xs ring-1 ring-white/25" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor" class="translate-x-[0.5px]"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.86-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14Z" /></svg>
+                <span class="pointer-events-none absolute inset-0 z-[2] m-auto flex h-6.5 w-6.5 items-center justify-center rounded-full bg-black/38 text-white/95 shadow-[0_2px_10px_rgba(0,0,0,0.35)] backdrop-blur-md ring-1 ring-white/30 transition-transform duration-150 group-hover:scale-105 sm:h-7 sm:w-7" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" class="h-full w-full" fill="currentColor"><path d="M 9.20 8.60 Q 9.20 7.15 10.46 7.88 L 16.34 11.28 Q 17.60 12.00 16.34 12.72 L 10.46 16.12 Q 9.20 16.85 9.20 15.40 Z" /></svg>
                 </span>
               {/if}
             </div>
@@ -2851,6 +2851,11 @@
               <div class="relative flex h-9 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg">
                 <FileIcon isDir={false} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="sm" />
                 <img draggable="false" use:lazyThumb={`/api/v1/fs/thumb?mount=${encodeURIComponent((entry as any).mount || appStore.currentMount)}&path=${encodeURIComponent(entry.path)}&w=360`} alt="" class="absolute inset-0 h-full w-full rounded-lg bg-black/15 object-cover" />
+                {#if isVideo(entry)}
+                  <span class="pointer-events-none absolute inset-0 z-[2] m-auto flex h-5 w-5 items-center justify-center rounded-full bg-black/42 text-white/95 shadow-xs backdrop-blur-xs ring-1 ring-white/25" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" class="h-full w-full" fill="currentColor"><path d="M 9.20 8.60 Q 9.20 7.15 10.46 7.88 L 16.34 11.28 Q 17.60 12.00 16.34 12.72 L 10.46 16.12 Q 9.20 16.85 9.20 15.40 Z" /></svg>
+                  </span>
+                {/if}
               </div>
             {:else}
               <div class="flex h-9 w-11 shrink-0 items-center justify-center">
