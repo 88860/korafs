@@ -2729,7 +2729,7 @@
                 class="absolute inset-0 h-full w-full rounded-xl bg-black/15 object-cover"
               />
               {#if isVideo(entry)}
-                <span class="pointer-events-none absolute inset-0 z-[2] m-auto flex h-6.5 w-6.5 items-center justify-center rounded-full bg-black/38 text-white/95 shadow-[0_2px_10px_rgba(0,0,0,0.35)] backdrop-blur-md ring-1 ring-white/30 transition-transform duration-150 group-hover:scale-105 sm:h-7 sm:w-7" aria-hidden="true">
+                <span class="pointer-events-none absolute inset-0 z-[2] m-auto flex h-6.5 w-6.5 items-center justify-center rounded-full bg-black/22 text-white/80 shadow-[0_2px_8px_rgba(0,0,0,0.22)] backdrop-blur-[5px] ring-1 ring-white/22 transition-all duration-150 group-hover:scale-105 group-hover:bg-black/32 group-hover:text-white/95 sm:h-7 sm:w-7" aria-hidden="true">
                   <svg viewBox="0 0 24 24" class="h-full w-full" fill="currentColor"><path d="M 9.20 8.60 Q 9.20 7.15 10.46 7.88 L 16.34 11.28 Q 17.60 12.00 16.34 12.72 L 10.46 16.12 Q 9.20 16.85 9.20 15.40 Z" /></svg>
                 </span>
               {/if}
@@ -2852,7 +2852,7 @@
                 <FileIcon isDir={false} name={entry.name} mime={entry.mime} pack={appStore.ui.icon_pack} size="sm" />
                 <img draggable="false" use:lazyThumb={`/api/v1/fs/thumb?mount=${encodeURIComponent((entry as any).mount || appStore.currentMount)}&path=${encodeURIComponent(entry.path)}&w=360`} alt="" class="absolute inset-0 h-full w-full rounded-lg bg-black/15 object-cover" />
                 {#if isVideo(entry)}
-                  <span class="pointer-events-none absolute inset-0 z-[2] m-auto flex h-5 w-5 items-center justify-center rounded-full bg-black/42 text-white/95 shadow-xs backdrop-blur-xs ring-1 ring-white/25" aria-hidden="true">
+                  <span class="pointer-events-none absolute inset-0 z-[2] m-auto flex h-5 w-5 items-center justify-center rounded-full bg-black/24 text-white/80 shadow-[0_1px_4px_rgba(0,0,0,0.2)] backdrop-blur-[4px] ring-1 ring-white/22" aria-hidden="true">
                     <svg viewBox="0 0 24 24" class="h-full w-full" fill="currentColor"><path d="M 9.20 8.60 Q 9.20 7.15 10.46 7.88 L 16.34 11.28 Q 17.60 12.00 16.34 12.72 L 10.46 16.12 Q 9.20 16.85 9.20 15.40 Z" /></svg>
                   </span>
                 {/if}
