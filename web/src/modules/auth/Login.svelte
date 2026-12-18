@@ -200,7 +200,7 @@
   <div class="no-scrollbar h-full w-full overflow-y-auto" style={customBgStyle}>
     <div class="grid min-h-full w-full grid-cols-1 lg:grid-cols-[1.08fr_1fr]">
       <div
-        class="hidden flex-col justify-between border-r border-[var(--border-subtle)] p-12 lg:flex {hasCustomBg ? 'bg-black/20 backdrop-blur-md dark:bg-black/35' : 'bg-[var(--bg-sidebar)]'}"
+        class="hidden flex-col justify-between border-r border-[var(--border-subtle)] p-12 lg:flex {hasCustomBg ? 'bg-black/20 backdrop-blur-md dark:bg-black/35' : 'bg-[var(--surface-card-glass)] backdrop-blur-xl'}"
       >
         <div class="flex items-center gap-2.5">
           <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
@@ -224,8 +224,8 @@
         </div>
       </div>
 
-      <div class="flex min-h-full items-center justify-center p-5 sm:p-8 {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}">
-        <form onsubmit={submit} class="k-view-enter w-full max-w-[360px] space-y-6 {hasCustomBg ? 'glass-panel rounded-2xl p-6 sm:p-7' : ''}">
+      <div class="flex min-h-full items-center justify-center p-5 sm:p-8">
+        <form onsubmit={submit} class="glass-panel k-view-enter w-full max-w-[360px] space-y-6 rounded-2xl p-6 sm:p-7">
           <div class="space-y-1.5">
             <div class="mb-4 flex items-center gap-2.5 lg:hidden">
               <img src={iconSrc} alt="logo" class="h-8 w-8 rounded-md object-contain" />
@@ -245,7 +245,7 @@
   </div>
 {:else if loginStyle === 'clock'}
   <!-- Editorial Clock + Form -->
-  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+  <div class="no-scrollbar h-full w-full overflow-y-auto" style={customBgStyle}>
     <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
       <div class="grid w-full max-w-[780px] grid-cols-1 gap-8 md:grid-cols-[1fr_360px] md:items-center">
         <div class="space-y-3 text-center md:text-left">
@@ -276,9 +276,9 @@
   </div>
 {:else if loginStyle === 'minimal'}
   <!-- Pure Borderless Minimal -->
-  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+  <div class="no-scrollbar h-full w-full overflow-y-auto" style={customBgStyle}>
     <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
-      <form onsubmit={submit} class="k-view-enter w-full max-w-[360px] space-y-6 {hasCustomBg ? 'glass-panel rounded-2xl p-6 sm:p-7' : ''}">
+      <form onsubmit={submit} class="glass-panel k-view-enter w-full max-w-[360px] space-y-6 rounded-2xl p-6 sm:p-7">
         <div class="space-y-2">
           <img src={iconSrc} alt="logo" class="h-9 w-9 rounded-md object-contain" />
           <h1 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">{titleText}</h1>
@@ -292,7 +292,7 @@
   </div>
 {:else if loginStyle === 'elevated'}
   <!-- Clean Centered Elevated Card -->
-  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+  <div class="no-scrollbar h-full w-full overflow-y-auto" style={customBgStyle}>
     <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
       <form
         onsubmit={submit}
@@ -312,7 +312,7 @@
   </div>
 {:else}
   <!-- Default: Focused Precision Card -->
-  <div class="no-scrollbar h-full w-full overflow-y-auto {hasCustomBg ? '' : 'bg-[var(--bg-page)]'}" style={customBgStyle}>
+  <div class="no-scrollbar h-full w-full overflow-y-auto" style={customBgStyle}>
     <div class="flex min-h-full w-full items-center justify-center p-5 sm:p-8">
       <div class="w-full max-w-[380px] space-y-5">
         <div class="flex items-center justify-between px-1">

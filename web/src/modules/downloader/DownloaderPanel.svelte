@@ -1530,7 +1530,7 @@
 
   <div class="mx-auto w-full max-w-[1920px] space-y-3 px-3 pt-2.5 pb-6 sm:px-6 sm:pt-3 lg:px-10 2xl:px-12">
   <!-- 紧凑分段筛选栏（固定单行高度，引擎列表异步返回绝不顶动下方任务区） -->
-  <div class="no-scrollbar k-view-enter flex h-8 flex-nowrap items-center justify-between gap-2 overflow-x-auto text-xs">
+  <div class="no-scrollbar k-view-enter flex flex-wrap items-center justify-between gap-2 text-xs sm:h-8 sm:flex-nowrap sm:overflow-x-auto">
     <div class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-0.5">
       <button
         onclick={() => setStatusFilter('all')}

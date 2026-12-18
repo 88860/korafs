@@ -2728,6 +2728,11 @@
                 alt=""
                 class="absolute inset-0 h-full w-full rounded-xl bg-black/15 object-cover"
               />
+              {#if isVideo(entry)}
+                <span class="pointer-events-none absolute right-1 bottom-1 z-[2] flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white shadow-xs backdrop-blur-xs ring-1 ring-white/25" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor" class="translate-x-[0.5px]"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.86-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14Z" /></svg>
+                </span>
+              {/if}
             </div>
           {:else}
             <div class="flex h-15 w-15 items-center justify-center sm:h-16 sm:w-16">
