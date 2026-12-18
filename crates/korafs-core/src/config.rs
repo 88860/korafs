@@ -97,7 +97,7 @@ fn default_site_title() -> String { "KoraFS".into() }
 fn default_theme_mode() -> String { "dark".into() }
 fn default_theme_preset() -> String { "carbon_dark".into() }
 fn default_accent_color() -> String { "#0a84ff".into() }
-fn default_glass_opacity() -> u8 { 72 }
+fn default_glass_opacity() -> u8 { 68 }
 fn default_icon_pack() -> String { "folded".into() }
 fn default_login_subtitle() -> String { String::new() }
 fn default_login_button() -> String { String::new() }

@@ -88,7 +88,7 @@
 
   let loading = $state(true);
   let banner = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
-  let appVersion = $state('v1.3.4');
+  let appVersion = $state('v1.4.0');
 
   // 界面语言、图案背景、自定义壁纸、图标主题与站点图标
   let uiDraft = $state<UiConfig>({ ...DEFAULT_UI });
@@ -130,13 +130,22 @@
     { id: 'minimal', label: appStore.lang === 'en' ? 'Borderless' : appStore.lang === 'zh-tw' ? '無框留白' : '无框留白', desc: appStore.lang === 'en' ? 'Pure typography on canvas' : appStore.lang === 'zh-tw' ? '純畫布零卡片極簡構圖' : '纯画布零卡片极简构图' },
   ]);
 
+  const THEME_BG_PREVIEWS: Record<string, string> = {
+    carbon_dark: 'radial-gradient(circle at 20% 20%, rgba(59,130,246,0.45), transparent 65%), radial-gradient(circle at 85% 85%, rgba(99,102,241,0.35), transparent 65%), #09090b',
+    porcelain_light: 'radial-gradient(circle at 20% 20%, rgba(59,130,246,0.32), transparent 65%), radial-gradient(circle at 85% 85%, rgba(139,92,246,0.22), transparent 65%), #f5f7fb',
+    obsidian_ember: 'radial-gradient(circle at 20% 20%, rgba(229,107,36,0.48), transparent 65%), radial-gradient(circle at 85% 85%, rgba(194,65,12,0.35), transparent 65%), #0c0c0e',
+    slate_mist: 'radial-gradient(circle at 20% 20%, rgba(15,118,110,0.34), transparent 65%), radial-gradient(circle at 85% 85%, rgba(45,212,191,0.26), transparent 65%), #edf2f6',
+    graphite_indigo: 'radial-gradient(circle at 20% 20%, rgba(94,106,210,0.50), transparent 65%), radial-gradient(circle at 85% 85%, rgba(129,140,248,0.34), transparent 65%), #0b0d12',
+    warm_linen: 'radial-gradient(circle at 20% 20%, rgba(180,83,9,0.28), transparent 65%), radial-gradient(circle at 85% 85%, rgba(245,158,11,0.24), transparent 65%), #f5f1e8',
+  };
+
   const THEME_SURFACE_PREVIEWS: Record<string, string> = {
-    carbon_dark: 'border-radius: 6px; border: 1px solid rgba(255,255,255,0.10);',
-    porcelain_light: 'border-radius: 6px; border: 1px solid rgba(15,23,42,0.10);',
-    obsidian_ember: 'border-radius: 6px; border: 1px solid rgba(255,255,255,0.10);',
-    slate_mist: 'border-radius: 6px; border: 1px solid rgba(15,23,42,0.10);',
-    graphite_indigo: 'border-radius: 6px; border: 1px solid rgba(255,255,255,0.10);',
-    warm_linen: 'border-radius: 6px; border: 1px solid rgba(41,37,36,0.12);',
+    carbon_dark: 'background: rgba(19,19,22,0.68); backdrop-filter: blur(8px); border-radius: 7px; border: 1px solid rgba(255,255,255,0.14);',
+    porcelain_light: 'background: rgba(255,255,255,0.72); backdrop-filter: blur(8px); border-radius: 7px; border: 1px solid rgba(15,23,42,0.10);',
+    obsidian_ember: 'background: rgba(22,22,26,0.68); backdrop-filter: blur(8px); border-radius: 7px; border: 1px solid rgba(255,255,255,0.14);',
+    slate_mist: 'background: rgba(255,255,255,0.72); backdrop-filter: blur(8px); border-radius: 7px; border: 1px solid rgba(15,23,42,0.10);',
+    graphite_indigo: 'background: rgba(20,24,33,0.68); backdrop-filter: blur(8px); border-radius: 7px; border: 1px solid rgba(255,255,255,0.14);',
+    warm_linen: 'background: rgba(253,252,249,0.74); backdrop-filter: blur(8px); border-radius: 7px; border: 1px solid rgba(41,37,36,0.12);',
   };
 
   const ACCENT_PRESETS = $derived([
@@ -1146,7 +1155,7 @@
     try {
       const [res, health] = await Promise.all([
         api<any>('/settings'),
-        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.3.4' })),
+        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.4.0' })),
       ]);
       if (health.version) appVersion = health.version;
       appStore.settingsCache = res;
@@ -2684,11 +2693,11 @@
                     >
                       <div
                         class="relative flex h-11 w-14 shrink-0 items-center justify-center overflow-hidden p-1.5 transition-transform duration-200 group-hover:scale-[1.03]"
-                        style="background: {preset.swatches[1]}; border-radius: 12px;"
+                        style="background: {THEME_BG_PREVIEWS[preset.id] || preset.swatches[1]}; border-radius: 12px;"
                       >
                         <div
                           class="flex h-full w-full items-center justify-center"
-                          style="background: {preset.swatches[2]}; {THEME_SURFACE_PREVIEWS[preset.id] || ''}"
+                          style="{THEME_SURFACE_PREVIEWS[preset.id] || ''}"
                         >
                           <img src={preset.web_icon} alt={appStore.t(preset.nameKey)} class="h-5 w-5 rounded-md object-cover shadow-xs" />
                         </div>
@@ -2731,7 +2740,7 @@
                 <div class="space-y-2">
                   <div class="flex items-center justify-between">
                     <span class="opacity-70">{appStore.t('settings.glassOpacityLabel')}</span>
-                    <span class="font-medium tabular-nums opacity-85">{uiDraft.glass_opacity ?? 72}%</span>
+                    <span class="font-medium tabular-nums opacity-85">{uiDraft.glass_opacity ?? 68}%</span>
                   </div>
                   <input
                     type="range"

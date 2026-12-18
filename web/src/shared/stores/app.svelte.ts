@@ -66,6 +66,7 @@ interface ThemePresetDefinition {
     | 'bg_color'
     | 'surface_color'
     | 'bg_pattern'
+    | 'glass_opacity'
     | 'icon_pack'
     | 'login_style'
   >;
@@ -85,6 +86,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       bg_color: '#09090b',
       surface_color: '#131316',
       bg_pattern: '',
+      glass_opacity: 68,
       icon_pack: 'minimal',
       login_style: 'focused',
     },
@@ -93,15 +95,16 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
     id: 'porcelain_light',
     nameKey: 'settings.presetPorcelainName',
     subtitleKey: 'settings.presetPorcelainSub',
-    swatches: ['#2563eb', '#fafafa', '#ffffff'],
+    swatches: ['#2563eb', '#f5f7fb', '#ffffff'],
     web_icon: THEME_WEB_ICONS.porcelain_light,
     config: {
       theme_preset: 'porcelain_light',
       default_theme: 'light',
       accent_color: '#2563eb',
-      bg_color: '#fafafa',
+      bg_color: '#f5f7fb',
       surface_color: '#ffffff',
       bg_pattern: '',
+      glass_opacity: 72,
       icon_pack: 'minimal',
       login_style: 'split',
     },
@@ -119,6 +122,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       bg_color: '#0c0c0e',
       surface_color: '#16161a',
       bg_pattern: '',
+      glass_opacity: 68,
       icon_pack: 'minimal',
       login_style: 'minimal',
     },
@@ -127,15 +131,16 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
     id: 'slate_mist',
     nameKey: 'settings.presetMistName',
     subtitleKey: 'settings.presetMistSub',
-    swatches: ['#0f766e', '#f1f4f6', '#ffffff'],
+    swatches: ['#0f766e', '#edf2f6', '#ffffff'],
     web_icon: THEME_WEB_ICONS.slate_mist,
     config: {
       theme_preset: 'slate_mist',
       default_theme: 'light',
       accent_color: '#0f766e',
-      bg_color: '#f1f4f6',
+      bg_color: '#edf2f6',
       surface_color: '#ffffff',
       bg_pattern: '',
+      glass_opacity: 72,
       icon_pack: 'minimal',
       login_style: 'elevated',
     },
@@ -153,6 +158,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       bg_color: '#0b0d12',
       surface_color: '#141821',
       bg_pattern: '',
+      glass_opacity: 68,
       icon_pack: 'minimal',
       login_style: 'focused',
     },
@@ -161,15 +167,16 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
     id: 'warm_linen',
     nameKey: 'settings.presetWarmName',
     subtitleKey: 'settings.presetWarmSub',
-    swatches: ['#b45309', '#f6f4ef', '#fdfcf9'],
+    swatches: ['#b45309', '#f5f1e8', '#fdfcf9'],
     web_icon: THEME_WEB_ICONS.warm_linen,
     config: {
       theme_preset: 'warm_linen',
       default_theme: 'light',
       accent_color: '#b45309',
-      bg_color: '#f6f4ef',
+      bg_color: '#f5f1e8',
       surface_color: '#fdfcf9',
       bg_pattern: '',
+      glass_opacity: 74,
       icon_pack: 'folded',
       login_style: 'split',
     },
@@ -207,7 +214,7 @@ export const DEFAULT_UI: UiConfig = {
   surface_color: '#131316',
   bg_pattern: '',
   bg_custom: '',
-  glass_opacity: 72,
+  glass_opacity: 68,
   icon_pack: 'minimal',
   login_style: 'focused',
   site_icon_url: '',
@@ -285,6 +292,7 @@ class AppStore {
           accent_color: preset.config.accent_color,
           bg_color: preset.config.bg_color,
           surface_color: preset.config.surface_color,
+          glass_opacity: preset.config.glass_opacity,
         },
         { saveCache }
       );
@@ -296,7 +304,7 @@ class AppStore {
     merged.theme_preset = (merged.theme_preset || 'carbon_dark').trim().toLowerCase();
     merged.bg_pattern = (merged.bg_pattern || '').trim().toLowerCase();
     const rawOp = Number(merged.glass_opacity);
-    merged.glass_opacity = Number.isFinite(rawOp) ? Math.min(100, Math.max(20, Math.round(rawOp))) : 72;
+    merged.glass_opacity = Number.isFinite(rawOp) ? Math.min(100, Math.max(20, Math.round(rawOp))) : 68;
     merged.icon_pack = (merged.icon_pack || 'folded').trim().toLowerCase();
     merged.login_style = normalizeLoginStyle(merged.login_style);
     this.ui = merged;
@@ -360,15 +368,16 @@ class AppStore {
         rootStyle.removeProperty('--bg-sidebar');
       }
       if (effectiveRgb) {
-        rootStyle.setProperty('--text-primary', isLightSurface ? '#0f172a' : '#f3f4f6');
-        rootStyle.setProperty('--text-secondary', isLightSurface ? '#475569' : '#a1a7b3');
-        rootStyle.setProperty('--text-muted', isLightSurface ? '#64748b' : '#7c8391');
-        rootStyle.setProperty('--border-subtle', isLightSurface ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.075)');
-        rootStyle.setProperty('--border-default', isLightSurface ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.115)');
-        rootStyle.setProperty('--border-strong', isLightSurface ? 'rgba(15, 23, 42, 0.20)' : 'rgba(255, 255, 255, 0.20)');
-        rootStyle.setProperty('--surface-subtle', isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.055)');
-        rootStyle.setProperty('--surface-hover', isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.045)');
-        rootStyle.setProperty('--surface-active', isLightSurface ? 'rgba(15, 23, 42, 0.075)' : 'rgba(255, 255, 255, 0.085)');
+        const isWarmLinen = isLightSurface && preset === 'warm_linen';
+        rootStyle.setProperty('--text-primary', isWarmLinen ? '#1c1917' : isLightSurface ? '#0f172a' : '#f3f4f6');
+        rootStyle.setProperty('--text-secondary', isWarmLinen ? '#57534e' : isLightSurface ? '#475569' : '#a1a7b3');
+        rootStyle.setProperty('--text-muted', isWarmLinen ? '#78716c' : isLightSurface ? '#64748b' : '#7c8391');
+        rootStyle.setProperty('--border-subtle', isWarmLinen ? 'rgba(41, 37, 36, 0.09)' : isLightSurface ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.085)');
+        rootStyle.setProperty('--border-default', isWarmLinen ? 'rgba(41, 37, 36, 0.14)' : isLightSurface ? 'rgba(15, 23, 42, 0.125)' : 'rgba(255, 255, 255, 0.13)');
+        rootStyle.setProperty('--border-strong', isWarmLinen ? 'rgba(41, 37, 36, 0.22)' : isLightSurface ? 'rgba(15, 23, 42, 0.20)' : 'rgba(255, 255, 255, 0.22)');
+        rootStyle.setProperty('--surface-subtle', isWarmLinen ? 'rgba(41, 37, 36, 0.045)' : isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.055)');
+        rootStyle.setProperty('--surface-hover', isWarmLinen ? 'rgba(41, 37, 36, 0.045)' : isLightSurface ? 'rgba(15, 23, 42, 0.04)' : 'rgba(255, 255, 255, 0.05)');
+        rootStyle.setProperty('--surface-active', isWarmLinen ? 'rgba(41, 37, 36, 0.08)' : isLightSurface ? 'rgba(15, 23, 42, 0.075)' : 'rgba(255, 255, 255, 0.09)');
       } else {
         for (const prop of ['--text-primary', '--text-secondary', '--text-muted', '--border-subtle', '--border-default', '--border-strong', '--surface-subtle', '--surface-hover', '--surface-active']) {
           rootStyle.removeProperty(prop);
@@ -380,18 +389,25 @@ class AppStore {
       const activePat = pat === 'custom' && !customUrl ? '' : pat;
       document.documentElement.setAttribute('data-bg-pattern', activePat);
       const toolbarRgb = bgRgb || cardRgb;
-      const unifiedAlpha = (Math.min(100, Math.max(20, Number(this.ui.glass_opacity) || 72)) / 100).toFixed(2);
+      const baseAlpha = Math.min(100, Math.max(20, Number(this.ui.glass_opacity) || 68)) / 100;
+      const cardAlpha = baseAlpha.toFixed(2);
+      const floatAlpha = Math.min(0.95, baseAlpha + 0.14).toFixed(2);
+      const toolbarAlpha = Math.min(0.92, baseAlpha + 0.08).toFixed(2);
       rootStyle.setProperty(
         '--surface-card-glass',
-        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${unifiedAlpha})`
+        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${cardAlpha})`
       );
       rootStyle.setProperty(
         '--surface-float-glass',
-        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${unifiedAlpha})`
+        `rgba(${cardRgb[0]}, ${cardRgb[1]}, ${cardRgb[2]}, ${floatAlpha})`
       );
       rootStyle.setProperty(
         '--surface-toolbar-glass',
-        `rgba(${toolbarRgb[0]}, ${toolbarRgb[1]}, ${toolbarRgb[2]}, ${unifiedAlpha})`
+        `rgba(${toolbarRgb[0]}, ${toolbarRgb[1]}, ${toolbarRgb[2]}, ${toolbarAlpha})`
+      );
+      rootStyle.setProperty(
+        '--glass-highlight',
+        isLightSurface ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.075)'
       );
       rootStyle.setProperty(
         '--bg-scrim',
