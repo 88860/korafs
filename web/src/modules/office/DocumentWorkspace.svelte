@@ -31,6 +31,7 @@
     file: string;
     number: number;
     texts: string[];
+    shapeIndices: number[];
     tables: string[][][];
     images: string[];
     notes: string;
@@ -141,6 +142,7 @@
       const res = await api<{ server_url: string; editor_config: any; token: string }>(
         `/office/config?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}&mode=${mode}`
       );
+      if (isDestroyed) return false;
       useOnlyOffice = true;
       await new Promise<void>((resolve, reject) => {
         if ((window as any).DocsAPI?.DocEditor) {
@@ -153,6 +155,7 @@
         s.onerror = () => reject(new Error('OnlyOffice script load failed'));
         document.head.appendChild(s);
       });
+      if (isDestroyed) return false;
       if (ooInitTimer) {
         clearTimeout(ooInitTimer);
         ooInitTimer = null;
@@ -445,10 +448,12 @@
         pptxXmlMap.set(sp, xmlStr);
         const xmlDoc = parser.parseFromString(xmlStr, 'application/xml');
 
-        // 提取全部形状文本框 (<p:sp>，包含分组形状 <p:grpSp> 内的文本框)
+        // 提取全部形状文本框 (<p:sp>，记录原始形状索引，清空再保存不串位)
         const spNodes = Array.from(xmlDoc.getElementsByTagNameNS('*', 'sp'));
         const texts: string[] = [];
-        for (const shape of spNodes) {
+        const shapeIndices: number[] = [];
+        for (let si = 0; si < spNodes.length; si++) {
+          const shape = spNodes[si];
           const paras = Array.from(shape.getElementsByTagNameNS('*', 'p'))
             .map((ap) =>
               Array.from(ap.getElementsByTagNameNS('*', 't'))
@@ -458,6 +463,7 @@
             .filter((line) => line.trim().length > 0);
           if (paras.length > 0) {
             texts.push(paras.join('\n'));
+            shapeIndices.push(si);
           }
         }
 
@@ -528,6 +534,7 @@
           file: sp,
           number: i + 1,
           texts,
+          shapeIndices,
           tables,
           images: imgs,
           notes,
@@ -637,9 +644,10 @@
         }
       }
 
-      // 若用户新增了末尾段落，追加到 sectPr 之前
-      const extraBlocks = docxBlocks.filter((b) => b.index >= pNodes.length && b.text.trim().length > 0);
+      // 若用户新增了末尾段落，按顺序追加到 sectPr 之前（保持空段索引同步不错位）
+      const extraBlocks = docxBlocks.filter((b) => b.index >= pNodes.length);
       const sectPr = bodyNode.getElementsByTagNameNS('*', 'sectPr')[0] || null;
+      let nextIdx = pNodes.length;
       for (const blk of extraBlocks) {
         const pEl = xmlDoc.createElementNS(wNs, 'w:p');
         const rEl = xmlDoc.createElementNS(wNs, 'w:r');
@@ -650,6 +658,7 @@
         pEl.appendChild(rEl);
         if (sectPr) bodyNode.insertBefore(pEl, sectPr);
         else bodyNode.appendChild(pEl);
+        blk.index = nextIdx++;
       }
 
       const serialized = new XMLSerializer().serializeToString(xmlDoc);
@@ -665,43 +674,41 @@
         if (!origXml) continue;
         const xmlDoc = parser.parseFromString(origXml, 'application/xml');
         const spNodes = Array.from(xmlDoc.getElementsByTagNameNS('*', 'sp'));
-        let textIdx = 0;
-        for (const shape of spNodes) {
+        for (let textIdx = 0; textIdx < sl.texts.length; textIdx++) {
+          const shapeIdx = sl.shapeIndices[textIdx];
+          const shape = shapeIdx !== undefined ? spNodes[shapeIdx] : undefined;
+          if (!shape) continue;
           const tNodes = Array.from(shape.getElementsByTagNameNS('*', 't'));
-          const hadText = tNodes.some((t) => (t.textContent || '').trim().length > 0);
-          if (!hadText) continue;
-          if (textIdx < sl.texts.length) {
-            const lines = sl.texts[textIdx].split('\n');
-            const txBody = shape.getElementsByTagNameNS('*', 'txBody')[0];
-            const firstP = txBody?.getElementsByTagNameNS('*', 'p')[0];
-            if (lines.length > 1 && txBody && firstP) {
-              const aNs = firstP.namespaceURI || 'http://schemas.openxmlformats.org/drawingml/2006/main';
-              const existingPs = Array.from(txBody.getElementsByTagNameNS('*', 'p'));
-              for (let idx = 1; idx < existingPs.length; idx++) {
-                existingPs[idx].parentNode?.removeChild(existingPs[idx]);
-              }
-              const firstTNodes = Array.from(firstP.getElementsByTagNameNS('*', 't'));
-              if (firstTNodes.length > 0) {
-                firstTNodes[0].textContent = lines[0];
-                for (let k = 1; k < firstTNodes.length; k++) firstTNodes[k].textContent = '';
-              }
-              for (let li = 1; li < lines.length; li++) {
-                const newP = xmlDoc.createElementNS(aNs, 'a:p');
-                const newR = xmlDoc.createElementNS(aNs, 'a:r');
-                const newT = xmlDoc.createElementNS(aNs, 'a:t');
-                newT.textContent = lines[li];
-                newR.appendChild(newT);
-                newP.appendChild(newR);
-                txBody.appendChild(newP);
-              }
-            } else {
-              tNodes[0].textContent = sl.texts[textIdx];
-              for (let k = 1; k < tNodes.length; k++) {
-                tNodes[k].textContent = '';
-              }
+          if (tNodes.length === 0) continue;
+          const lines = sl.texts[textIdx].split('\n');
+          const txBody = shape.getElementsByTagNameNS('*', 'txBody')[0];
+          const firstP = txBody?.getElementsByTagNameNS('*', 'p')[0];
+          if (lines.length > 1 && txBody && firstP) {
+            const aNs = firstP.namespaceURI || 'http://schemas.openxmlformats.org/drawingml/2006/main';
+            const existingPs = Array.from(txBody.getElementsByTagNameNS('*', 'p'));
+            for (let idx = 1; idx < existingPs.length; idx++) {
+              existingPs[idx].parentNode?.removeChild(existingPs[idx]);
+            }
+            const firstTNodes = Array.from(firstP.getElementsByTagNameNS('*', 't'));
+            if (firstTNodes.length > 0) {
+              firstTNodes[0].textContent = lines[0];
+              for (let k = 1; k < firstTNodes.length; k++) firstTNodes[k].textContent = '';
+            }
+            for (let li = 1; li < lines.length; li++) {
+              const newP = xmlDoc.createElementNS(aNs, 'a:p');
+              const newR = xmlDoc.createElementNS(aNs, 'a:r');
+              const newT = xmlDoc.createElementNS(aNs, 'a:t');
+              newT.textContent = lines[li];
+              newR.appendChild(newT);
+              newP.appendChild(newR);
+              txBody.appendChild(newP);
+            }
+          } else {
+            tNodes[0].textContent = sl.texts[textIdx];
+            for (let k = 1; k < tNodes.length; k++) {
+              tNodes[k].textContent = '';
             }
           }
-          textIdx++;
         }
         const serialized = new XMLSerializer().serializeToString(xmlDoc);
         pptxXmlMap.set(sl.file, serialized);
@@ -1092,6 +1099,25 @@
     const z = pdfZoom;
     if (!loading && !error && !useOnlyOffice && kind === 'pdf' && pdfDoc && pdfContainerEl) {
       void renderPdfPages(z);
+      let lastW = pdfContainerEl.clientWidth;
+      let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+      const ro = typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (!pdfContainerEl || z !== 'fit') return;
+            const nextW = pdfContainerEl.clientWidth;
+            if (Math.abs(nextW - lastW) < 24) return;
+            lastW = nextW;
+            if (resizeTimer) clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => {
+              if (!isDestroyed && pdfDoc && pdfContainerEl) void renderPdfPages('fit');
+            }, 160);
+          })
+        : null;
+      ro?.observe(pdfContainerEl);
+      return () => {
+        if (resizeTimer) clearTimeout(resizeTimer);
+        ro?.disconnect();
+      };
     }
   });
 
@@ -1142,16 +1168,17 @@
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
       </button>
 
-      <div class="min-w-0">
-        <div class="flex items-center gap-2">
-          <span class="truncate text-sm font-semibold">{fileName}</span>
+      <div class="min-w-0 flex-1">
+        <div class="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <span class="min-w-0 truncate text-sm font-semibold">{fileName}</span>
           {#if editMode}
-            <span class="shrink-0 rounded-full bg-[var(--accent-15)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+            <span class="hidden shrink-0 rounded-full bg-[var(--accent-15)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] sm:inline-block">
               {appStore.t('doc.editingBadge')}
             </span>
           {/if}
           {#if dirty}
-            <span class="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400">
+            <span class="h-2 w-2 shrink-0 rounded-full bg-amber-500 sm:hidden" title={appStore.t('doc.unsaved')}></span>
+            <span class="hidden shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-600 sm:inline-block dark:text-amber-400">
               {appStore.t('doc.unsaved')}
             </span>
           {/if}
@@ -1160,11 +1187,11 @@
         {#if saveMessage}
           <div
             class="truncate text-[11px] {saveState === 'error'
-              ? 'text-red-400'
+              ? 'text-red-500 dark:text-red-400'
               : saveState === 'reconnecting'
-                ? 'text-amber-400'
+                ? 'text-amber-600 dark:text-amber-400'
                 : saveState === 'verified'
-                  ? 'text-emerald-400'
+                  ? 'text-emerald-600 dark:text-emerald-400'
                   : 'opacity-65'}"
           >
             {saveMessage}
@@ -1184,7 +1211,7 @@
           <button
             type="button"
             onclick={() => stepPdfZoom(-0.2)}
-            class="k-tap flex h-7 w-7 items-center justify-center rounded-full hover:bg-black/8 dark:hover:bg-white/12"
+            class="k-tap flex h-7 w-7 items-center justify-center rounded-full leading-none hover:bg-black/8 dark:hover:bg-white/12"
             title={appStore.t('office.zoomOut')}
           >−</button>
           <button
@@ -1196,14 +1223,14 @@
           <button
             type="button"
             onclick={() => stepPdfZoom(0.2)}
-            class="k-tap flex h-7 w-7 items-center justify-center rounded-full hover:bg-black/8 dark:hover:bg-white/12"
+            class="k-tap flex h-7 w-7 items-center justify-center rounded-full leading-none hover:bg-black/8 dark:hover:bg-white/12"
             title={appStore.t('office.zoomIn')}
           >+</button>
         </div>
         <a
           href={`/api/v1/fs/raw?mount=${encodeURIComponent(mount)}&path=${encodeURIComponent(path)}&download=1`}
           download={fileName}
-          class="k-pill k-tap flex h-8 items-center gap-1 rounded-full bg-[var(--accent)] px-3 font-medium text-white shadow hover:brightness-110"
+          class="k-pill k-tap flex h-8 w-8 items-center justify-center gap-1 rounded-full bg-[var(--accent)] font-medium text-white shadow hover:brightness-110 sm:w-auto sm:px-3"
           title={appStore.t('office.downloadPdf')}
         >
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
@@ -1315,7 +1342,7 @@
             <tbody>
               {#each activeSheet.rows as row, rIdx}
                 <tr>
-                  <td class="border border-black/10 bg-black/[0.03] px-2 py-1 text-center font-mono text-[11px] opacity-55 dark:border-white/10 dark:bg-white/[0.03]">
+                  <td class="sticky left-0 z-10 border border-black/10 bg-[var(--bg-page)] px-2 py-1 text-center font-mono text-[11px] text-[var(--text-secondary)] dark:border-white/10">
                     {rIdx + 1}
                   </td>
                   {#each row as cell, cIdx}
@@ -1439,7 +1466,7 @@
             <button
               type="button"
               onclick={() => (activeSlideIdx = idx)}
-              class="k-tap flex shrink-0 flex-col gap-1 rounded-2xl border p-2.5 text-left text-xs transition {activeSlideIdx === idx
+              class="k-tap flex w-36 shrink-0 flex-col gap-1 rounded-2xl border p-2.5 text-left text-xs transition sm:w-full {activeSlideIdx === idx
                 ? 'border-[var(--accent)] bg-[var(--accent-12)]'
                 : 'border-black/8 bg-black/[0.03] dark:border-white/10 dark:bg-white/[0.03]'}"
             >

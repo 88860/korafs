@@ -684,11 +684,13 @@ pub(crate) async fn check_update(user: AuthUser) -> Result<Json<serde_json::Valu
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let latest = v["tag_name"].as_str().unwrap_or(current);
         let has_update = parse_semver(latest) > parse_semver(current);
+        let raw_url = v["html_url"].as_str().unwrap_or(releases_url);
+        let safe_url = if raw_url.starts_with("https://github.com/88860/korafs/") { raw_url } else { releases_url };
         return Ok(Json(serde_json::json!({
             "current_version": current,
             "latest_version": latest,
             "has_update": has_update,
-            "release_url": v["html_url"].as_str().unwrap_or(releases_url),
+            "release_url": safe_url,
             "notes": v["body"].as_str().unwrap_or(""),
             "published_at": v["published_at"].as_str().unwrap_or(""),
         })));
@@ -732,11 +734,12 @@ pub(crate) async fn check_update(user: AuthUser) -> Result<Json<serde_json::Valu
                 && let Some(tag) = extract_release_tag_from_location(loc)
             {
                 let has_update = parse_semver(tag) > parse_semver(current);
+                let safe_loc = if loc.starts_with("https://github.com/88860/korafs/") { loc } else { releases_url };
                 return Ok(Json(serde_json::json!({
                     "current_version": current,
                     "latest_version": tag,
                     "has_update": has_update,
-                    "release_url": loc,
+                    "release_url": safe_loc,
                     "notes": "",
                     "published_at": "",
                 })));

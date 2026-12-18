@@ -1,4 +1,4 @@
-export interface DndScrollOptions {
+interface DndScrollOptions {
   /** 触发边缘自动滚屏的顶部/底部热区高度（px） */
   edgeSize?: number;
   /** 60fps 基准下的单帧最大滚屏像素（自动按刷新率归一） */
@@ -7,7 +7,7 @@ export interface DndScrollOptions {
   onScrollTick?: () => void;
 }
 
-export interface DndAutoScroller {
+interface DndAutoScroller {
   updatePointer: (clientX: number, clientY: number) => void;
   stop: () => void;
   isActive: () => boolean;

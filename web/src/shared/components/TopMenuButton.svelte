@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { onDestroy, type Snippet } from 'svelte';
   import { appStore } from '../stores/app.svelte';
   import { portal } from '../actions/portal';
 
@@ -35,6 +35,12 @@
   $effect(() => {
     if (appStore.activePopover !== 'none' && appStore.activePopover !== 'topmenu' && open) {
       setOpen(false);
+    }
+  });
+
+  onDestroy(() => {
+    if (open && appStore.activePopover === 'topmenu') {
+      appStore.activePopover = 'none';
     }
   });
 </script>

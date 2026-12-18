@@ -554,12 +554,21 @@
       animateToSlide(1);
     } else if ((e.metaKey || e.ctrlKey) && (e.key === '+' || e.key === '=')) {
       e.preventDefault();
-      imgScale = Math.min(4, Math.round((imgScale + 0.35) * 100) / 100);
+      const next = clampScale(Math.round((imgScale + 0.35) * 100) / 100);
+      imgScale = next;
+      const p = clampPan(imgTx, imgTy, next);
+      imgTx = p.x;
+      imgTy = p.y;
     } else if ((e.metaKey || e.ctrlKey) && e.key === '-') {
       e.preventDefault();
       const next = Math.max(1, Math.round((imgScale - 0.35) * 100) / 100);
       if (next <= 1) resetImgTransform(true);
-      else imgScale = next;
+      else {
+        imgScale = next;
+        const p = clampPan(imgTx, imgTy, next);
+        imgTx = p.x;
+        imgTy = p.y;
+      }
     } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
       e.preventDefault();
       resetImgTransform(true);

@@ -16,6 +16,7 @@ class TaskManager {
   cancellingIds = $state<Set<string>>(new Set());
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private syncInFlight = false;
   private lastRunningIds = new Set<string>();
   private autoCloseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private finishedSeenAt = new Map<string, number>();
@@ -79,6 +80,8 @@ class TaskManager {
   }
 
   async sync(): Promise<BgJob[]> {
+    if (this.syncInFlight) return this.jobs;
+    this.syncInFlight = true;
     try {
       const list = await api<BgJob[]>('/tasks');
       this.jobs = list;
@@ -110,6 +113,8 @@ class TaskManager {
       return list;
     } catch {
       return this.jobs;
+    } finally {
+      this.syncInFlight = false;
     }
   }
 

@@ -552,12 +552,12 @@
 
         <div class="flex shrink-0 items-center justify-between gap-2 px-4 py-2.5">
           <div class="flex min-w-0 items-center gap-2">
-            <span class="text-[14px] font-semibold">{appStore.t('job.centerTitle')}</span>
-            <span class="rounded-full bg-black/6 px-2 py-0.5 text-[11px] font-medium tabular-nums dark:bg-white/10">
+            <span class="truncate text-[14px] font-semibold whitespace-nowrap">{appStore.t('job.centerTitle')}</span>
+            <span class="shrink-0 rounded-full bg-black/6 px-2 py-0.5 text-[11px] font-medium tabular-nums dark:bg-white/10">
               {doneCount}/{totalCount}
             </span>
             {#if totalSpeedBps > 0}
-              <span class="tabular-nums text-[11px] opacity-60">{fmtBytes(totalSpeedBps)}/s</span>
+              <span class="shrink-0 tabular-nums text-[11px] opacity-60">{fmtBytes(totalSpeedBps)}/s</span>
             {/if}
           </div>
           <div class="flex shrink-0 items-center gap-1.5">
@@ -747,18 +747,18 @@
         <button
           type="button"
           onclick={() => uploadStore.resolveConflict('skip')}
-          class="k-pill k-tap h-9 min-w-0 truncate rounded-full bg-black/6 px-2 font-medium dark:bg-white/10"
-        >{appStore.t('upload.skip')}</button>
+          class="k-pill k-tap h-9 min-w-0 rounded-full bg-black/6 px-2 font-medium dark:bg-white/10"
+        ><span class="truncate">{appStore.t('upload.skip')}</span></button>
         <button
           type="button"
           onclick={() => uploadStore.resolveConflict('rename')}
-          class="k-pill k-tap h-9 min-w-0 truncate rounded-full bg-black/10 px-2 font-medium dark:bg-white/15"
-        >{appStore.t('upload.autoRename')}</button>
+          class="k-pill k-tap h-9 min-w-0 rounded-full bg-black/10 px-2 font-medium dark:bg-white/15"
+        ><span class="truncate">{appStore.t('upload.autoRename')}</span></button>
         <button
           type="button"
           onclick={() => uploadStore.resolveConflict('overwrite')}
-          class="k-pill k-tap h-9 min-w-0 truncate rounded-full bg-[var(--accent)] px-2 font-medium text-white shadow"
-        >{appStore.t('upload.overwrite')}</button>
+          class="k-pill k-tap h-9 min-w-0 rounded-full bg-[var(--accent)] px-2 font-medium text-white shadow"
+        ><span class="truncate">{appStore.t('upload.overwrite')}</span></button>
       </div>
     </div>
   </div>

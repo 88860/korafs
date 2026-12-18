@@ -110,7 +110,7 @@
         <span>{appStore.t('doc.staleSaveCopy')}</span>
       </button>
 
-      <div class="grid gap-2 {remoteDeleted ? 'grid-cols-2' : 'grid-cols-2'}">
+      <div class="grid gap-2 {remoteDeleted ? 'grid-cols-1' : 'grid-cols-2'}">
         {#if !remoteDeleted}
           <button
             type="button"

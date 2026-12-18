@@ -866,8 +866,6 @@
     cancelLongPress();
     suppressNextClick = false;
     longPressStart = { x: e.clientX, y: e.clientY };
-    const cx = e.clientX;
-    const cy = e.clientY;
     longPressTimer = setTimeout(() => {
       longPressTimer = null;
       longPressStart = null;
@@ -1269,7 +1267,6 @@
         refreshDiskUsage();
       }
     } catch (err: unknown) {
-      if (compressModal) compressModal = { ...compressModal, busy: false };
       showNotice(appStore.err(err), 'err');
     }
   }
@@ -1278,7 +1275,7 @@
   const dragSessionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   let internalDragging = false;
   let internalDropHandled = false;
-  let dragOutEntry: FileEntry | null = null;
+  let dragOutPaths: string[] = [];
   let dragPayload = $state<{ sessionId: string; mount: string; paths: string[] } | null>(null);
   let dropHoverTarget = $state<string | null>(null);
   let dropHoverLabel = $state<string | null>(null);
@@ -1311,10 +1308,10 @@
     }
     internalDragging = true;
     internalDropHandled = false;
-    dragOutEntry = entry;
     marqueeStart = null;
     marqueeBox = null;
     const dragPaths = selected.has(entry.path) && visibleSelectedPaths.length > 0 ? visibleSelectedPaths : [entry.path];
+    dragOutPaths = dragPaths;
     dragPayload = isReadonly
       ? null
       : {
@@ -1357,23 +1354,23 @@
 
   function onEntryDragEnd(e: DragEvent) {
     dndScroller.stop();
-    const target = dragOutEntry;
+    const outPaths = dragOutPaths;
     const handledInternally = internalDropHandled;
-    dragOutEntry = null;
+    dragOutPaths = [];
     dragPayload = null;
     dropHoverTarget = null;
     dropHoverLabel = null;
     dragVisual.active = false;
     internalDragging = false;
     internalDropHandled = false;
-    if (!target || handledInternally) return;
+    if (outPaths.length === 0 || handledInternally) return;
     const droppedOutside =
       e.clientX <= 0 ||
       e.clientY <= 0 ||
       e.clientX >= window.innerWidth ||
       e.clientY >= window.innerHeight;
     if (droppedOutside) {
-      void downloadBrowserFiles([target.path]);
+      void downloadBrowserFiles(outPaths);
     }
   }
 
@@ -2140,6 +2137,10 @@
     clearTimeout(noticeTimer);
     clearTimeout(searchTimer);
     clearTimeout(longPressTimer);
+    clearTimeout(navAnimTimer);
+    if (shareCopiedTimer) clearTimeout(shareCopiedTimer);
+    try { loadDirAbort?.abort(); } catch {}
+    try { searchAbort?.abort(); } catch {}
   });
 </script>
 
@@ -2679,6 +2680,7 @@
             }
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              e.stopPropagation();
               openEntry(entry, e as unknown as MouseEvent);
             }
           }}
@@ -2692,7 +2694,7 @@
           <button
             type="button"
             onclick={(e) => onCheckboxClick(e, entry)}
-            class="absolute top-1.5 right-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-md border transition {selected.has(entry.path) ? 'border-[var(--accent)] bg-[var(--accent)] text-white opacity-100' : selectMode ? 'border-black/25 bg-white/75 opacity-100 dark:border-white/30 dark:bg-black/45' : 'border-black/25 bg-white/75 opacity-0 pointer-events-none sm:group-hover:pointer-events-auto sm:group-hover:opacity-100 dark:border-white/30 dark:bg-black/45'}"
+            class="absolute top-1.5 right-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-md border transition {selected.has(entry.path) ? 'border-[var(--accent)] bg-[var(--accent)] text-white opacity-100' : selectMode ? 'border-black/25 bg-white/75 opacity-100 dark:border-white/30 dark:bg-black/45' : 'border-black/25 bg-white/75 opacity-0 pointer-events-none md:group-hover:pointer-events-auto md:group-hover:opacity-100 dark:border-white/30 dark:bg-black/45'}"
             title={appStore.t('fs.selectTip')}
             aria-label={appStore.t('fs.checkAria')}
           >
@@ -2761,7 +2763,7 @@
               onblur={() => {
                 if (!inlineRenameComposing) void commitInlineRename();
               }}
-              class="mt-1.5 w-full rounded-lg border border-[var(--accent)] bg-[var(--surface-card)] px-1.5 py-0.5 text-center text-[12px] font-medium leading-snug shadow-sm outline-none ring-2 ring-[var(--accent-20)] select-text disabled:opacity-60"
+              class="mt-1.5 w-full rounded-lg border border-[var(--accent)] bg-[var(--surface-card)] px-1.5 py-0.5 text-center text-[12px] font-medium leading-snug shadow-sm outline-none ring-2 ring-[var(--accent-25)] select-text disabled:opacity-60"
             />
           {:else}
             <div class="mt-1.5 line-clamp-2 w-full text-[12.5px] font-medium leading-snug [overflow-wrap:anywhere]">{entry.name}</div>
@@ -2817,6 +2819,7 @@
             }
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              e.stopPropagation();
               openEntry(entry, e as unknown as MouseEvent);
             }
           }}
@@ -2831,7 +2834,7 @@
             <button
               type="button"
               onclick={(e) => onCheckboxClick(e, entry)}
-              class="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border transition {selected.has(entry.path) ? 'border-[var(--accent)] bg-[var(--accent)] text-white' : selectMode ? 'border-black/25 dark:border-white/30' : 'hidden border-black/25 sm:flex sm:opacity-0 sm:group-hover:opacity-100 dark:border-white/30'}"
+              class="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border transition {selected.has(entry.path) ? 'border-[var(--accent)] bg-[var(--accent)] text-white' : selectMode ? 'border-black/25 dark:border-white/30' : 'hidden border-black/25 md:flex md:opacity-0 md:group-hover:opacity-100 dark:border-white/30'}"
               title={appStore.t('fs.selectTip')}
               aria-label={appStore.t('fs.checkAria')}
             >
@@ -2878,7 +2881,7 @@
                   onblur={() => {
                     if (!inlineRenameComposing) void commitInlineRename();
                   }}
-                  class="w-full max-w-md rounded-lg border border-[var(--accent)] bg-[var(--surface-card)] px-2 py-0.5 text-[13px] font-medium shadow-sm outline-none ring-2 ring-[var(--accent-20)] select-text disabled:opacity-60"
+                  class="w-full max-w-md rounded-lg border border-[var(--accent)] bg-[var(--surface-card)] px-2 py-0.5 text-[13px] font-medium shadow-sm outline-none ring-2 ring-[var(--accent-25)] select-text disabled:opacity-60"
                 />
               {:else}
                 <div class="truncate text-[13.5px] font-medium">{entry.name}</div>
@@ -3179,7 +3182,6 @@
     use:fitViewportMenu={{ x: blankCtxMenu.x, y: blankCtxMenu.y }}
     onclick={(e) => e.stopPropagation()}
     oncontextmenu={(e) => e.preventDefault()}
-    style="left: {blankCtxMenu.x}px; top: {blankCtxMenu.y}px;"
     class="glass-float k-anim-menu fixed z-[65] max-h-[calc(100dvh-16px)] w-56 divide-y divide-black/6 overflow-y-auto rounded-2xl py-1 text-[12.5px] shadow-lg dark:divide-white/8"
   >
     <div class="py-0.5">
@@ -3275,7 +3277,7 @@
           }}
         >
           <span>{appStore.t('common.selectAll')}</span>
-          <span class="text-[11px] opacity-40">Ctrl+A</span>
+          <span class="font-mono text-[10.5px] opacity-40">{formatShortcut('selectAll', isMac)}</span>
         </button>
       </div>
     {/if}
@@ -3731,7 +3733,7 @@
     mount={appStore.currentMount}
     path={playingPath}
     playlist={mediaPlaylist}
-    onSelectMedia={(_m, p) => { playingPath = p; }}
+    onSelectMedia={(m, p) => { if (m) appStore.currentMount = m; playingPath = p; }}
     onClose={() => { playingPath = null; requestAnimationFrame(() => resumePendingThumbs()); }}
   />
 {/if}
@@ -3798,7 +3800,7 @@
             <span class="tabular-nums text-[11.5px] opacity-55">{fmtShareExpiry(primaryExpiry)}</span>
           {/if}
         </div>
-        <div class="grid grid-cols-5 gap-1 rounded-2xl bg-black/[0.05] p-1 dark:bg-white/[0.07]">
+        <div class="grid grid-cols-3 gap-1 rounded-2xl bg-black/[0.05] p-1 sm:grid-cols-5 dark:bg-white/[0.07]">
           {#each [[1, appStore.t('share.days1')], [7, appStore.t('share.days7')], [30, appStore.t('share.days30')], [0, appStore.t('share.forever')], [-1, appStore.t('share.custom')]] as [val, label]}
             <button
               type="button"
@@ -3807,7 +3809,7 @@
                 shareModal.ttlPreset = val as any;
                 if (val !== -1) refreshShareModalLinks();
               }}
-              class="k-tap flex h-8 items-center justify-center rounded-xl px-1 text-[12px] font-medium transition-all {shareModal.ttlPreset === val
+              class="k-tap flex h-8 items-center justify-center rounded-xl px-1.5 text-[12px] font-medium whitespace-nowrap transition-all {shareModal.ttlPreset === val
                 ? 'bg-[var(--accent)] text-white shadow-sm'
                 : 'opacity-70 hover:bg-black/[0.04] hover:opacity-100 dark:hover:bg-white/[0.06]'}"
             >{label}</button>

@@ -1,4 +1,4 @@
-import { api } from '../api/client';
+import { api, notifyUnauthorized } from '../api/client';
 import { appStore } from './app.svelte';
 
 type ConflictPolicy = 'ask' | 'overwrite' | 'rename' | 'skip';
@@ -70,6 +70,9 @@ async function apiRetry<T>(path: string, init?: RequestInit): Promise<T> {
       ) {
         await new Promise((r) => setTimeout(r, backoffs[attempt]));
         continue;
+      }
+      if (res.status === 401) {
+        notifyUnauthorized();
       }
       const err = await res.json().catch(() => ({ message: res.statusText }));
       throw new HttpStatusError(res.status, err.message || res.statusText);
@@ -734,6 +737,9 @@ class UploadManager {
                 updateProgress();
               }
             );
+            if (status === 401) {
+              notifyUnauthorized();
+            }
             if (status < 200 || status >= 300) {
               throw new HttpStatusError(status, data?.error || data?.message || `HTTP ${status}`);
             }
@@ -828,6 +834,9 @@ class UploadManager {
             continue;
           }
 
+          if (status === 401) {
+            notifyUnauthorized();
+          }
           if (status < 200 || status >= 300) {
             throw new HttpStatusError(status, data?.error || data?.message || `HTTP ${status}`);
           }

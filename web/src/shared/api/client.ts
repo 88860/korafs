@@ -13,6 +13,10 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorizedCallback = fn;
 }
 
+export function notifyUnauthorized() {
+  onUnauthorizedCallback?.();
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const { headers: customHeaders, ...restInit } = init || {};
   const mergedHeaders = new Headers(customHeaders);

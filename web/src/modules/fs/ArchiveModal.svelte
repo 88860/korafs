@@ -312,7 +312,7 @@
     {#if !isReadonly}
       <div class="space-y-2 border-b border-black/8 px-4 py-3 text-xs dark:border-white/10">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex min-w-0 flex-1 items-center gap-2">
+          <div class="flex min-w-[180px] flex-1 items-center gap-2">
             <span class="shrink-0 opacity-65">{appStore.t('archive.targetDir')}：</span>
             <button
               type="button"

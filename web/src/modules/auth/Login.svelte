@@ -44,7 +44,7 @@
   const hasCustomBg = $derived(ui.bg_pattern === 'custom' && Boolean((ui.bg_custom || '').trim()));
   const customBgStyle = $derived(
     previewMode && hasCustomBg
-      ? `background-color: var(--bg-page); background-image: linear-gradient(var(--bg-scrim, rgba(8, 10, 14, 0.56)), var(--bg-scrim, rgba(8, 10, 14, 0.56))), url("${(ui.bg_custom || '').trim().replace(/"/g, '%22')}"); background-position: center; background-size: cover; background-repeat: no-repeat;`
+      ? `background-color: var(--bg-page); background-image: linear-gradient(var(--bg-scrim, rgba(8, 10, 14, 0.56)), var(--bg-scrim, rgba(8, 10, 14, 0.56))), url("${(ui.bg_custom || '').trim().replace(/\\/g, '%5C').replace(/"/g, '%22')}"); background-position: center; background-size: cover; background-repeat: no-repeat;`
       : ''
   );
 

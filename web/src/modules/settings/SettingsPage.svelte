@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { api } from '../../shared/api/client';
+  import { api, notifyUnauthorized } from '../../shared/api/client';
   import { appStore, BUILTIN_WEB_ICONS, DEFAULT_UI, THEME_PRESETS, getEffectiveSiteIcon, normalizeLoginStyle, type LoginStyleId, type UiConfig } from '../../shared/stores/app.svelte';
   import Login from '../auth/Login.svelte';
   import { copyText } from '../../shared/utils/clipboard';
@@ -88,7 +88,7 @@
 
   let loading = $state(true);
   let banner = $state<{ text: string; kind: 'ok' | 'err' } | null>(null);
-  let appVersion = $state('v1.3.2');
+  let appVersion = $state('v1.3.3');
 
   // 界面语言、图案背景、自定义壁纸、图标主题与站点图标
   let uiDraft = $state<UiConfig>({ ...DEFAULT_UI });
@@ -449,9 +449,7 @@
 
   // 关于标题严格仅显示“关于” / “About”，不附带站点名或其他文字
   const aboutLabel = $derived(appStore.lang === 'en' ? 'About' : appStore.lang === 'zh-tw' ? '關於' : '关于');
-  const settingsRootTitle = $derived(appStore.t('nav.settings'));
-
-  const pageTitle = $derived(settingsRootTitle);
+  const pageTitle = $derived(appStore.t('nav.settings'));
 
 
 
@@ -687,6 +685,9 @@
         if (xhr.status >= 200 && xhr.status < 300) {
           onProgress(100);
           resolve(data);
+        } else if (xhr.status === 401) {
+          notifyUnauthorized();
+          reject(new Error(data.error || data.message || 'Unauthorized'));
         } else if (xhr.status === 413) {
           reject(new Error(appStore.lang === 'en' ? 'Image is too large for the server or proxy limit' : appStore.lang === 'zh-tw' ? '圖片體積超出伺服器或反向代理上傳限制' : '图片体积超出服务器或反向代理上传限制'));
         } else {
@@ -723,6 +724,9 @@
     if (res.ok) {
       onProgress(100);
       return data;
+    }
+    if (res.status === 401) {
+      notifyUnauthorized();
     }
     if (res.status === 413) {
       throw new Error(appStore.lang === 'en' ? 'Image is too large for the server or proxy limit' : appStore.lang === 'zh-tw' ? '圖片體積超出伺服器或反向代理上傳限制' : '图片体积超出服务器或反向代理上传限制');
@@ -1071,13 +1075,15 @@
     }
   }
 
-  async function removeManagedUser(u: ManagedUser) {
+  async function removeManagedUser(u: ManagedUser): Promise<boolean> {
     try {
       await api(`/admin/users/${u.id}`, { method: 'DELETE' });
       await loadManagedUsers();
       showBanner(appStore.t('settings.userDeleted', { user: u.username }));
+      return true;
     } catch (err: unknown) {
       showBanner(appStore.err(err), 'err');
+      return false;
     }
   }
 
@@ -1140,7 +1146,7 @@
     try {
       const [res, health] = await Promise.all([
         api<any>('/settings'),
-        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.3.2' })),
+        api<{ version?: string }>('/health').catch(() => ({ version: 'v1.3.3' })),
       ]);
       if (health.version) appVersion = health.version;
       appStore.settingsCache = res;
@@ -1985,6 +1991,7 @@
 
   async function pollDownloaderStatusesSilent() {
     if (!isAdmin || loading || dlPollInFlight || savingDl || Boolean(updatingDlEngine) || Boolean(uninstallingDlEngine) || typeof document === 'undefined' || document.hidden || appStore.activeTab !== 'settings') return;
+    if (activeSubPanel && activeSubPanel.kind !== 'downloader_detail') return;
     dlPollInFlight = true;
     try {
       await loadDownloaderStatuses();
@@ -2629,7 +2636,7 @@
                     </div>
                   </div>
                   <div class="flex flex-col items-center justify-center bg-white p-4">
-                    <div class="flex h-[460px] w-full max-w-[440px] items-center justify-center overflow-hidden rounded-2xl bg-white">
+                    <div class="flex h-[min(460px,62dvh)] w-full max-w-[440px] items-center justify-center overflow-hidden rounded-2xl bg-white">
                       {#key xunleiIframeKey}
                         <iframe
                           src="/api/v1/downloads/xunlei/ui/?korafs_qr=1"
@@ -2799,10 +2806,10 @@
         <!-- 7. 关于（单卡汇总 + 开源致谢/免责声明二级面板） -->
         <div id="sec-about" class="scroll-mt-16 lg:scroll-mt-5">
           <section class="glass-panel k-settings-card space-y-4 rounded-2xl p-5 sm:p-6">
-            <div class="flex items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex min-w-0 items-center gap-3">
                 <img src={getEffectiveSiteIcon(appStore.ui)} alt="logo" class="h-11 w-11 shrink-0 object-contain drop-shadow-[0_3px_10px_rgba(0,0,0,0.22)]" />
-                <div>
+                <div class="min-w-0">
                   <div class="flex items-center gap-2 text-base font-semibold">
                     <span>KoraFS</span>
                     <span class="k-pill h-5 rounded-full bg-black/[0.05] px-2.5 text-[11px] font-normal opacity-80 dark:bg-white/[0.09]">{appVersion}</span>
@@ -2812,34 +2819,35 @@
                       rel="noopener noreferrer"
                       title="GitHub · KoraFS"
                       aria-label="GitHub"
-                      class="k-tap inline-flex h-6 w-6 items-center justify-center rounded-full bg-black/[0.05] opacity-75 transition hover:bg-black/12 hover:opacity-100 dark:bg-white/[0.09] dark:hover:bg-white/15"
+                      class="k-tap inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/[0.05] opacity-75 transition hover:bg-black/12 hover:opacity-100 dark:bg-white/[0.09] dark:hover:bg-white/15"
                     >
                       <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
                         <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
                       </svg>
                     </a>
                   </div>
-                  <p class="mt-0.5 text-[11px] opacity-60">{appStore.t('settings.curVersion')} {appVersion}</p>
+                  <p class="mt-0.5 truncate text-[11px] opacity-60">{appStore.t('settings.curVersion')} {appVersion}</p>
                 </div>
               </div>
               {#if isAdmin}
                 <button
                   onclick={checkUpdate}
                   disabled={checkingUpdate}
-                  class="k-pill k-tap h-8 shrink-0 rounded-full bg-[var(--accent)] px-4 text-xs font-medium text-white shadow hover:brightness-110 disabled:opacity-50"
+                  class="k-pill k-tap h-8 shrink-0 rounded-full bg-[var(--accent)] px-4 text-xs font-medium whitespace-nowrap text-white shadow hover:brightness-110 disabled:opacity-50"
                 >{checkingUpdate ? appStore.t('settings.checkingUpdate') : appStore.t('settings.checkUpdate')}</button>
               {/if}
             </div>
 
             {#if updateError}
-              <div class="k-anim-rise rounded-2xl bg-red-500/10 p-3 text-xs text-red-400">{updateError}</div>
+              <div class="k-anim-rise rounded-2xl bg-red-500/10 p-3 text-xs text-red-500 dark:text-red-400">{updateError}</div>
             {:else if updateInfo}
+              {@const safeReleaseUrl = /^https?:\/\//i.test(updateInfo.release_url || '') ? updateInfo.release_url : 'https://github.com/88860/korafs/releases'}
               <div class="k-anim-rise space-y-1.5 rounded-2xl bg-black/[0.04] p-3 text-xs dark:bg-white/[0.05]">
-                <div class="flex items-center justify-between">
-                  <span class="font-medium {updateInfo.has_update ? 'text-[var(--accent)]' : 'text-emerald-500 dark:text-emerald-400'}">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium {updateInfo.has_update ? 'text-[var(--accent)]' : 'text-emerald-600 dark:text-emerald-400'}">
                     {updateInfo.has_update ? appStore.t('settings.hasUpdate', { ver: updateInfo.latest_version }) : appStore.t('settings.isLatest', { ver: updateInfo.current_version })}
                   </span>
-                  <a href={updateInfo.release_url} target="_blank" rel="noopener" class="text-[11px] text-[var(--accent)] hover:underline">{appStore.t('settings.viewRelease')}</a>
+                  <a href={safeReleaseUrl} target="_blank" rel="noopener noreferrer" class="shrink-0 text-[11px] whitespace-nowrap text-[var(--accent)] hover:underline">{appStore.t('settings.viewRelease')}</a>
                 </div>
                 {#if updateInfo.notes}
                   <div class="max-h-28 overflow-y-auto whitespace-pre-wrap text-[11px] opacity-70">{updateInfo.notes}</div>
@@ -3322,8 +3330,8 @@
                 </span>
               </div>
               <button
-                onclick={async () => { await removeManagedUser(u); activeSubPanel = null; }}
-                class="k-pill k-tap h-7 rounded-full bg-red-500/12 px-3 text-[11px] font-medium text-red-500 hover:bg-red-500/20"
+                onclick={async () => { if (await removeManagedUser(u)) activeSubPanel = null; }}
+                class="k-pill k-tap h-7 shrink-0 rounded-full bg-red-500/12 px-3 text-[11px] font-medium text-red-500 hover:bg-red-500/20"
               >{appStore.t('common.delete')}</button>
             </div>
 

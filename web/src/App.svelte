@@ -23,7 +23,6 @@
   let navSeq = 0;
   let lastBackAt = 0;
   let promptTimer: any = null;
-  let rearmTimer: any = null;
   let filesReturnAnim = $state(false);
   let filesReturnTimer: any = null;
 
@@ -155,7 +154,6 @@
     if (now - lastBackAt < 2200) {
       appStore.backPrompt = '';
       clearTimeout(promptTimer);
-      clearTimeout(rearmTimer);
       guardArmed = false;
       try {
         if (window.history.state?.kfsGuard || window.history.state?.kfsLayer) {
@@ -168,7 +166,6 @@
     guardArmed = false;
     appStore.backPrompt = appStore.t('app.exitPrompt', { title: appStore.ui.site_title || 'KoraFS' });
     clearTimeout(promptTimer);
-    clearTimeout(rearmTimer);
     try {
       navSeq += 1;
       window.history.pushState({ kfsGuard: true, root: true, seq: navSeq }, '');
@@ -251,7 +248,6 @@
   onDestroy(() => {
     setUnauthorizedHandler(null);
     clearTimeout(promptTimer);
-    clearTimeout(rearmTimer);
     clearTimeout(filesReturnTimer);
   });
 </script>

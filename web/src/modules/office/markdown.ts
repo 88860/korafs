@@ -16,8 +16,8 @@ function sanitizeMdUrl(raw: string, allowDataImg = false): string {
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
   if (!cleaned) return '#';
   const lower = cleaned.toLowerCase();
-  // 禁止协议相对 URL (//host)，避免绕过外链/同源判断
-  if (lower.startsWith('//')) return '#';
+  // 禁止协议相对 URL (//host 或 /\host)，避免绕过外链/同源判断
+  if (lower.startsWith('//') || lower.startsWith('/\\')) return '#';
   const allowed =
     lower.startsWith('https://') ||
     lower.startsWith('http://') ||

@@ -178,12 +178,8 @@
 
   // 内嵌播放器与压缩包打开状态
   let streamingVideo = $state<{
-    mount?: string;
-    path?: string;
-    engine?: string;
-    taskId?: string;
-    fileIndex?: number;
-    url?: string;
+    mount: string;
+    path: string;
     title: string;
   } | null>(null);
   let openedArchive = $state<{ mount: string; path: string } | null>(null);
@@ -1309,7 +1305,7 @@
     }
   }
 
-  async function openTaskFileLikeFs(t: DownloadTask, f: TaskFileEntry, taskCompleted: boolean) {
+  async function openTaskFileLikeFs(f: TaskFileEntry, taskCompleted: boolean) {
     const ext = (f.name.includes('.') ? f.name.split('.').pop()! : '').toLowerCase();
     const isFileDone = taskCompleted || (f.progress || 0) >= 99.9;
     if (!isFileDone) {
@@ -1572,7 +1568,7 @@
     {@const allChecked = filteredTasks.length > 0 && filteredTasks.every((t) => selectedKeys.has(taskKey(t)))}
     {@const selectedList = filteredTasks.filter((t) => selectedKeys.has(taskKey(t)))}
     {@const retryableSelected = selectedList.filter((t) => t.status === 'error')}
-    <div data-dl-selectbar="true" class="glass-panel k-anim-rise sticky top-16 z-20 flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3.5 py-2 text-xs shadow-sm">
+    <div data-dl-selectbar="true" class="glass-panel k-anim-rise sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3.5 py-2 text-xs shadow-sm sm:top-15">
       <div class="flex items-center gap-2">
         <button
           type="button"
@@ -1662,22 +1658,24 @@
         <!-- 标题与状态 -->
         <div class="flex items-start justify-between gap-2.5">
           <div class="flex min-w-0 flex-1 items-start gap-2.5">
-            {#if selectMode}
-              <input
-                type="checkbox"
-                checked={checked}
-                onchange={() => toggleTaskSelected(t)}
-                class="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)]"
-              />
-            {:else}
-              <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full {st.dot} sm:group-hover:hidden"></span>
-              <input
-                type="checkbox"
-                checked={false}
-                onchange={() => toggleTaskSelected(t)}
-                class="mt-1 hidden h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)] sm:group-hover:block"
-              />
-            {/if}
+            <div class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+              {#if selectMode}
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onchange={() => toggleTaskSelected(t)}
+                  class="h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                />
+              {:else}
+                <span class="h-2 w-2 rounded-full {st.dot} sm:group-hover:hidden"></span>
+                <input
+                  type="checkbox"
+                  checked={false}
+                  onchange={() => toggleTaskSelected(t)}
+                  class="hidden h-4 w-4 cursor-pointer accent-[var(--accent)] sm:group-hover:block"
+                />
+              {/if}
+            </div>
             <div class="min-w-0 flex-1">
               <div class="line-clamp-2 text-[14px] font-medium leading-snug break-all">
                 {t.name}
@@ -2339,7 +2337,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               onclick={() => {
-                if (filesSheet && fileDone) openTaskFileLikeFs(filesSheet.task, f, parentDone);
+                if (filesSheet && fileDone) openTaskFileLikeFs(f, parentDone);
               }}
               class="flex items-center justify-between gap-2.5 rounded-2xl border border-black/8 bg-black/[0.02] p-2.5 text-xs transition dark:border-white/10 dark:bg-white/[0.04] {fileDone ? 'cursor-pointer hover:bg-black/6 dark:hover:bg-white/8' : ''}"
             >
@@ -2375,7 +2373,7 @@
                   type="button"
                   onclick={(e) => {
                     e.stopPropagation();
-                    filesSheet && openTaskFileLikeFs(filesSheet.task, f, parentDone);
+                    filesSheet && openTaskFileLikeFs(f, parentDone);
                   }}
                   class="k-pill k-tap h-7 shrink-0 rounded-full bg-[var(--accent-15)] px-3 font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
                 >{appStore.t('fs.open')}</button>

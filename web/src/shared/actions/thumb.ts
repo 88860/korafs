@@ -7,6 +7,8 @@
  * - 内置 512 条 LRU Blob 缓存，返回已访问目录时零网络秒开
  */
 
+import { notifyUnauthorized } from '../api/client';
+
 const MAX_CONCURRENT = 6;
 const MAX_CACHE = 512;
 
@@ -129,6 +131,7 @@ function pumpQueue() {
     fetch(task.url, { credentials: 'include', signal: ctrl.signal })
       .then((res) => {
         if (!res.ok) {
+          if (res.status === 401) notifyUnauthorized();
           const err = new Error(String(res.status)) as Error & { status?: number };
           err.status = res.status;
           throw err;

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import type Hls from 'hls.js';
-  import { api } from '../../shared/api/client';
+  import { api, notifyUnauthorized } from '../../shared/api/client';
   import { appStore } from '../../shared/stores/app.svelte';
   import { abortPendingThumbs, resumePendingThumbs } from '../../shared/actions/thumb';
   import ActivitySpinner from '../../shared/components/ActivitySpinner.svelte';
@@ -422,14 +422,14 @@
     };
   });
 
-  const SUB_LANG_OPTIONS: Array<{ value: 'zh-cn' | 'zh-tw' | 'en' | 'ja' | 'ko' | 'all'; label: string }> = [
+  const SUB_LANG_OPTIONS = $derived<Array<{ value: 'zh-cn' | 'zh-tw' | 'en' | 'ja' | 'ko' | 'all'; label: string }>>([
     { value: 'zh-cn', label: '简体中文' },
     { value: 'zh-tw', label: '繁體中文' },
     { value: 'en', label: 'English' },
     { value: 'ja', label: '日本語' },
     { value: 'ko', label: '한국어' },
     { value: 'all', label: appStore.t('player.allLangs') },
-  ];
+  ]);
 
   const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
   const SKIP_OPTIONS = [5, 10, 15, 30];
@@ -815,6 +815,10 @@
   }
 
   function makeVttBlobUrl(vttText: string): string {
+    while (blobUrls.length > 0) {
+      const old = blobUrls.pop();
+      if (old) URL.revokeObjectURL(old);
+    }
     const blob = new Blob([vttText], { type: 'text/vtt;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     blobUrls.push(url);
@@ -1257,7 +1261,7 @@
   function stopSessionBeacon() {
     if (hlsSessionId && typeof fetch === 'function') {
       try {
-        fetch(`/api/v1/media/hls/${hlsSessionId}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
+        fetch(`/api/v1/media/hls/${encodeURIComponent(hlsSessionId)}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
       } catch {}
     }
   }
@@ -1284,7 +1288,7 @@
     if (hlsSessionId) {
       const id = hlsSessionId;
       hlsSessionId = null;
-      await fetch(`/api/v1/media/hls/${id}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
+      await fetch(`/api/v1/media/hls/${encodeURIComponent(id)}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
     }
   }
 
@@ -1306,7 +1310,7 @@
     if (hlsSessionId) {
       const id = hlsSessionId;
       hlsSessionId = null;
-      fetch(`/api/v1/media/hls/${id}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
+      fetch(`/api/v1/media/hls/${encodeURIComponent(id)}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
     }
   }
 
@@ -1521,14 +1525,14 @@
           }),
         });
         if (myGen !== playGeneration) {
-          fetch(`/api/v1/media/hls/${started.session_id}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
+          fetch(`/api/v1/media/hls/${encodeURIComponent(started.session_id)}`, { method: 'DELETE', credentials: 'include', keepalive: true }).catch(() => {});
           return;
         }
         if (started.pipeline) hwPipeline = started.pipeline;
         hlsSessionId = started.session_id;
         playUrl = started.playlist_url;
         heartbeatTimer = setInterval(
-          () => hlsSessionId && api(`/media/hls/${hlsSessionId}/heartbeat`, { method: 'POST' }).catch(() => {}),
+          () => hlsSessionId && api(`/media/hls/${encodeURIComponent(hlsSessionId)}/heartbeat`, { method: 'POST' }).catch(() => {}),
           4000
         );
       }
@@ -1702,7 +1706,7 @@
     if (playerRoot) {
       const w = playerRoot.clientWidth;
       const h = playerRoot.clientHeight;
-      const kbOpenAttr = typeof document !== 'undefined' && document.documentElement.dataset.kbOpen === '1';
+      const kbOpenAttr = typeof document !== 'undefined' && document.documentElement.hasAttribute('data-kb-open');
       const activeEditable = typeof document !== 'undefined' && isEditableTarget(document.activeElement);
       const sameWidth = stageWidth > 0 && Math.abs(w - stageWidth) < 8;
       const heightDropped = lockedStageH > 0 && lockedStageH - h >= 120;
@@ -1863,6 +1867,10 @@
       try {
         const url = `/api/v1/media/preview?mount=${encodeURIComponent(m)}&path=${encodeURIComponent(fPath)}&sec=${bucket}`;
         const res = await fetch(url, { credentials: 'include', signal: ctrl.signal });
+        if (res.status === 401) {
+          notifyUnauthorized();
+          return;
+        }
         if (!res.ok || ctrl.signal.aborted || isDestroyed) return;
         const blob = await res.blob();
         if (ctrl.signal.aborted || isDestroyed || blob.size === 0) return;
@@ -2454,7 +2462,9 @@
       e.preventDefault();
       e.stopPropagation();
       togglePlay();
-    } else if (/^[0-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && totalDuration > 0) {
+    } else if (e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    } else if (/^[0-9]$/.test(e.key) && totalDuration > 0) {
       e.preventDefault();
       const target = (Number(e.key) / 10) * totalDuration;
       seekAbsoluteSec(target);
@@ -2503,16 +2513,16 @@
       e.preventDefault();
       const next = [...SPEED_OPTIONS].reverse().find((r) => r < playbackRate) || SPEED_OPTIONS[0];
       setSpeed(next);
-    } else if ((e.key === '\\' || e.key === 'z' || e.key === 'Z') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === '\\' || e.key === 'z' || e.key === 'Z') {
       e.preventDefault();
       setSpeed(1);
-    } else if (e.key === ',' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === ',' && !e.shiftKey) {
       e.preventDefault();
       stepFrame(-1);
-    } else if (e.key === '.' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === '.' && !e.shiftKey) {
       e.preventDefault();
       stepFrame(1);
-    } else if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === 'p' || e.key === 'P') {
       e.preventDefault();
       if (e.shiftKey && prevMediaItem) switchEpisode(prevMediaItem);
       else if (!e.shiftKey && pipSupported) void togglePip();
@@ -2522,16 +2532,16 @@
     } else if (e.key === 'PageUp' && prevMediaItem) {
       e.preventDefault();
       switchEpisode(prevMediaItem);
-    } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === 'i' || e.key === 'I') {
       e.preventDefault();
       showStats = !showStats;
       if (showStats) sampleLivePlaybackStats();
-    } else if ((e.key === 'a' || e.key === 'A') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === 'a' || e.key === 'A') {
       e.preventDefault();
       videoFit = videoFit === 'contain' ? 'cover' : 'contain';
       savePlayerPrefs();
       showToast(videoFit === 'cover' ? appStore.t('player.fitCover') : appStore.t('player.fitContain'));
-    } else if ((e.key === '?' || e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === '?' || e.key === 'h' || e.key === 'H') {
       e.preventDefault();
       showShortcuts = !showShortcuts;
     }
@@ -2762,8 +2772,7 @@
       inert={!controlsVisible}
       onpointerdown={(e) => e.stopPropagation()}
       onpointerup={(e) => e.stopPropagation()}
-      class="cinema-top-grad pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 px-3 pt-3 pb-8 transition-all duration-200 sm:px-6 sm:pt-5 sm:pb-10 {controlsVisible ? 'visible opacity-100' : 'invisible opacity-0'}"
-      style="padding-top: max(0.75rem, env(safe-area-inset-top)); padding-left: max(0.75rem, env(safe-area-inset-left)); padding-right: max(0.75rem, env(safe-area-inset-right));"
+      class="cinema-top-grad cinema-safe-header pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 pb-8 transition-all duration-200 sm:pb-10 {controlsVisible ? 'visible opacity-100' : 'invisible opacity-0'}"
     >
       <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} flex min-w-0 flex-1 items-center gap-1.5 sm:gap-3">
         <button
@@ -2821,8 +2830,7 @@
       onpointerdown={(e) => e.stopPropagation()}
       onpointerup={(e) => e.stopPropagation()}
       onclick={(e) => e.stopPropagation()}
-      class="cinema-glass cinema-scroll absolute right-3 z-40 max-h-[calc(100vh-4.75rem)] overflow-y-auto rounded-2xl p-3 text-[13px] text-white shadow-xl sm:top-15 sm:right-5 sm:max-h-[68vh] {openMenu === 'quality' ? 'w-[min(256px,calc(100vw-1.5rem))] sm:w-[264px]' : 'w-[min(284px,calc(100vw-1.5rem))] sm:w-[292px]'}"
-      style="top: max(3.4rem, calc(env(safe-area-inset-top) + 2.75rem));"
+      class="cinema-glass cinema-scroll cinema-menu-panel absolute right-3 z-40 max-h-[calc(100dvh-4.75rem)] overflow-y-auto rounded-2xl p-3 text-[13px] text-white shadow-xl sm:right-5 sm:max-h-[68dvh] {openMenu === 'quality' ? 'w-[min(256px,calc(100vw-1.5rem))] sm:w-[264px]' : 'w-[min(284px,calc(100vw-1.5rem))] sm:w-[292px]'}"
     >
       {#if openMenu === 'quality'}
         {#if subMenu === 'root'}
@@ -2937,15 +2945,15 @@
             <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg>
             <span>{appStore.t('player.speedTitle')}</span>
           </button>
-          <div class="grid grid-cols-2 gap-1">
+          <div class="flex flex-col gap-0.5">
             {#each SPEED_OPTIONS as r}
               <button
                 type="button"
                 onclick={() => { setSpeed(r); subMenu = 'root'; }}
-                class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {playbackRate === r ? 'font-semibold text-white' : 'text-white/75'}"
+                class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {playbackRate === r ? 'bg-white/12 font-semibold text-white' : 'text-white/75'}"
               >
-                <span>{r === 1 ? appStore.t('player.speedNormal') : `${r}×`}</span>
-                {#if playbackRate === r}<span>✓</span>{/if}
+                <span class="tabular-nums">{r === 1 ? appStore.t('player.speedNormal') : `${r}×`}</span>
+                {#if playbackRate === r}<span class="text-white">✓</span>{/if}
               </button>
             {/each}
           </div>
@@ -2958,15 +2966,15 @@
             <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg>
             <span>{appStore.t('player.skipInterval')}</span>
           </button>
-          <div class="grid grid-cols-2 gap-1">
+          <div class="flex flex-col gap-0.5">
             {#each SKIP_OPTIONS as s}
               <button
                 type="button"
                 onclick={() => { skipIntervalSec = s; savePlayerPrefs(); subMenu = 'root'; }}
-                class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {skipIntervalSec === s ? 'font-semibold text-white' : 'text-white/75'}"
+                class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 transition hover:bg-white/10 {skipIntervalSec === s ? 'bg-white/12 font-semibold text-white' : 'text-white/75'}"
               >
-                <span>{s}s</span>
-                {#if skipIntervalSec === s}<span>✓</span>{/if}
+                <span class="tabular-nums">{s}s</span>
+                {#if skipIntervalSec === s}<span class="text-white">✓</span>{/if}
               </button>
             {/each}
           </div>
@@ -3187,16 +3195,16 @@
               </button>
             </div>
 
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <select
                 bind:value={onlineLang}
-                class="h-7 rounded-lg border border-white/15 bg-[#18181d] px-2 text-xs text-white outline-none"
+                class="h-7 min-w-0 rounded-lg border border-white/15 bg-[#18181d] px-2 text-xs text-white outline-none"
               >
                 {#each SUB_LANG_OPTIONS as opt}
                   <option value={opt.value} class="bg-[#18181d] text-white">{opt.label}</option>
                 {/each}
               </select>
-              <label class="flex items-center gap-1.5 text-xs text-white/75 {isReadonly ? 'cursor-not-allowed opacity-40' : 'cursor-pointer'}">
+              <label class="flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap text-white/75 {isReadonly ? 'cursor-not-allowed opacity-40' : 'cursor-pointer'}">
                 <input type="checkbox" bind:checked={saveBesideVideo} disabled={isReadonly} class="h-3.5 w-3.5 accent-[#E50914]" />
                 <span class="leading-none">{appStore.t('player.saveBesideVideo')}</span>
               </label>
@@ -3246,8 +3254,7 @@
       onpointerdown={(e) => e.stopPropagation()}
       onpointerup={(e) => e.stopPropagation()}
       onclick={(e) => e.stopPropagation()}
-      class="cinema-bottom-grad pointer-events-none absolute inset-x-0 bottom-0 z-30 flex flex-col gap-1 px-3 pt-8 pb-3 transition-all duration-200 sm:gap-1.5 sm:px-6 sm:pt-10 sm:pb-4 {controlsVisible ? 'visible opacity-100' : 'invisible opacity-0'}"
-      style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); padding-left: max(0.75rem, env(safe-area-inset-left)); padding-right: max(0.75rem, env(safe-area-inset-right));"
+      class="cinema-bottom-grad cinema-safe-footer pointer-events-none absolute inset-x-0 bottom-0 z-30 flex flex-col gap-1 pt-8 transition-all duration-200 sm:gap-1.5 sm:pt-10 {controlsVisible ? 'visible opacity-100' : 'invisible opacity-0'}"
     >
       <!-- 全宽极细进度条行（100% 满宽，更精准拖拽与预览） -->
       <div class="{controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'} flex w-full items-center">
@@ -3481,7 +3488,7 @@
     aria-label={appStore.t('player.tapToPlay')}
   >
     <svg viewBox="0 0 24 24" class="cinema-center-svg drop-shadow-[0_2px_8px_rgba(0,0,0,0.35)]" fill="currentColor">
-      <path d="M7.2 6.2c0-.92 1-1.48 1.8-1.02l9.2 5.78c.76.48.76 1.6 0 2.08l-9.2 5.78c-.8.46-1.8-.1-1.8-1.02V6.2Z" />
+      <path d="M8.1 6.2c0-.92 1-1.48 1.8-1.02l9.2 5.78c.76.48.76 1.6 0 2.08l-9.2 5.78c-.8.46-1.8-.1-1.8-1.02V6.2Z" />
     </svg>
   </button>
 
@@ -3491,7 +3498,7 @@
       {#if centerTapFeedback.kind === 'play'}
         <div class="cinema-tap-pop pointer-events-none absolute top-1/2 left-1/2 z-35 flex items-center justify-center rounded-full text-white">
           <svg viewBox="0 0 24 24" class="cinema-center-svg drop-shadow-[0_2px_8px_rgba(0,0,0,0.4)]" fill="currentColor">
-            <path d="M7.2 6.2c0-.92 1-1.48 1.8-1.02l9.2 5.78c.76.48.76 1.6 0 2.08l-9.2 5.78c-.8.46-1.8-.1-1.8-1.02V6.2Z" />
+            <path d="M8.1 6.2c0-.92 1-1.48 1.8-1.02l9.2 5.78c.76.48.76 1.6 0 2.08l-9.2 5.78c-.8.46-1.8-.1-1.8-1.02V6.2Z" />
           </svg>
         </div>
       {:else}
@@ -3597,17 +3604,17 @@
     </div>
   {/if}
 
-  <!-- 断点续播恢复胶囊（左下角极简提示 + 一键重播） -->
+  <!-- 断点续播恢复胶囊（左下角完整提示 + 从头播放，窄屏自适应不溢出） -->
   {#if resumeBanner && !isLocked}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div
       onpointerdown={(e) => e.stopPropagation()}
       onpointerup={(e) => e.stopPropagation()}
       onclick={(e) => e.stopPropagation()}
-      class="cinema-glass absolute left-4 z-35 flex items-center gap-2 rounded-full px-3 py-1 text-xs whitespace-nowrap text-white shadow-xl sm:left-6"
+      class="cinema-glass absolute left-4 z-35 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full px-3.5 py-1.5 text-xs whitespace-nowrap text-white shadow-xl sm:left-6"
       style="bottom: calc(max(5.2rem, {footerHeight + 16}px) + env(safe-area-inset-bottom));"
     >
-      <span class="tabular-nums text-white/85">{appStore.t('player.resumedFrom', { time: fmtClock(resumeBanner.sec) })}</span>
+      <span class="min-w-0 truncate tabular-nums text-white/85">{appStore.t('player.resumedFrom', { time: fmtClock(resumeBanner.sec) })}</span>
       <button
         type="button"
         onclick={() => {
@@ -3615,12 +3622,12 @@
           persistResumeProgress(true);
           seekAbsoluteSec(0);
         }}
-        class="rounded-full bg-white/15 px-2 py-0.5 font-medium text-white transition hover:bg-white/25"
+        class="shrink-0 rounded-full bg-white/15 px-2.5 py-0.5 font-medium text-white transition hover:bg-white/25"
       >{appStore.t('player.restartFromZero')}</button>
       <button
         type="button"
         onclick={() => (resumeBanner = null)}
-        class="text-white/55 hover:text-white"
+        class="shrink-0 text-white/55 hover:text-white"
         aria-label={appStore.t('common.close')}
       >✕</button>
     </div>
@@ -3839,6 +3846,34 @@
 
   .cinema-controls-row {
     height: var(--cinema-btn);
+  }
+  .cinema-safe-header {
+    padding-top: max(0.75rem, env(safe-area-inset-top));
+    padding-left: max(0.75rem, env(safe-area-inset-left));
+    padding-right: max(0.75rem, env(safe-area-inset-right));
+  }
+  .cinema-safe-footer {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+    padding-left: max(0.75rem, env(safe-area-inset-left));
+    padding-right: max(0.75rem, env(safe-area-inset-right));
+  }
+  .cinema-menu-panel {
+    top: max(3.4rem, calc(env(safe-area-inset-top) + 2.75rem));
+  }
+  @media (min-width: 640px) {
+    .cinema-safe-header {
+      padding-top: max(1.25rem, env(safe-area-inset-top));
+      padding-left: max(1.5rem, env(safe-area-inset-left));
+      padding-right: max(1.5rem, env(safe-area-inset-right));
+    }
+    .cinema-safe-footer {
+      padding-bottom: max(1rem, env(safe-area-inset-bottom));
+      padding-left: max(1.5rem, env(safe-area-inset-left));
+      padding-right: max(1.5rem, env(safe-area-inset-right));
+    }
+    .cinema-menu-panel {
+      top: max(3.75rem, calc(env(safe-area-inset-top) + 3.25rem));
+    }
   }
 
   .cinema-sub-line {
