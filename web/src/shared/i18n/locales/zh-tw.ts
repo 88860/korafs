@@ -371,6 +371,10 @@ export const ZH_TW: Record<string, string> = {
   'player.infoBitrate': '碼率',
   'player.infoPlaybackSpeed': '播放速率',
   'player.touchBoostSlideHint': '左右滑動調速',
+  'player.slideDownToLock': '下滑鎖定倍速',
+  'player.releaseToLock': '放手鎖定 {rate}×',
+  'player.speedLockedPill': '已鎖定 {rate}×',
+  'player.tapToUnlockSpeed': '點擊恢復',
   'player.allLangs': '全部語言',
   'welcome.gotIt': '知道了',
 

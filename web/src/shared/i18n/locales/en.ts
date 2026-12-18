@@ -370,6 +370,10 @@ export const EN: Record<string, string> = {
   'player.infoBitrate': 'Bitrate',
   'player.infoPlaybackSpeed': 'Playback Rate',
   'player.touchBoostSlideHint': 'Slide left/right for speed',
+  'player.slideDownToLock': 'Slide down to lock',
+  'player.releaseToLock': 'Release to lock {rate}×',
+  'player.speedLockedPill': '{rate}× Locked',
+  'player.tapToUnlockSpeed': 'Tap to reset',
   'player.allLangs': 'All Languages',
   'welcome.gotIt': 'Got it',
 

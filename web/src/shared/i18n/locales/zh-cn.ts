@@ -389,6 +389,10 @@ export const ZH_CN: Record<string, string> = {
   'player.infoBitrate': '码率',
   'player.infoPlaybackSpeed': '播放速率',
   'player.touchBoostSlideHint': '左右滑动调速',
+  'player.slideDownToLock': '下滑锁定倍速',
+  'player.releaseToLock': '松手锁定 {rate}×',
+  'player.speedLockedPill': '已锁定 {rate}×',
+  'player.tapToUnlockSpeed': '点击恢复',
   'player.allLangs': '全部语言',
   'welcome.gotIt': '知道了',
   // Full 3-language UI coverage
