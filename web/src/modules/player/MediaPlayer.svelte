@@ -220,6 +220,10 @@
   let touchBoostWillLock = $state(false);
   let speedBoostLocked = $state(false);
   let lockedBoostReturnRate = $state(1);
+  let lockConfirmBurstSeq = $state(0);
+  let lockConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let boostUnlockFeedback = $state<{ rate: number; seq: number } | null>(null);
+  let boostUnlockTimer: ReturnType<typeof setTimeout> | null = null;
   let boostUnlockHoldConsumed = false;
   let centerTapFeedback = $state<{ kind: 'play' | 'pause'; seq: number } | null>(null);
   let centerTapTimer: ReturnType<typeof setTimeout> | null = null;
@@ -524,6 +528,8 @@
     if (!item || !onSelectMedia) return;
     clearAutoNext();
     speedBoostLocked = false;
+    clearLockConfirmBurst();
+    clearBoostUnlockFeedback();
     persistResumeProgress(false);
     onSelectMedia(item.mount || mount, item.path);
   }
@@ -618,11 +624,57 @@
     return 0;
   }
 
+  function clearToastNotice() {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    toastNotice = '';
+  }
+
+  function clearLockConfirmBurst() {
+    if (lockConfirmTimer) {
+      clearTimeout(lockConfirmTimer);
+      lockConfirmTimer = null;
+    }
+    lockConfirmBurstSeq = 0;
+  }
+
+  function triggerLockConfirmBurst() {
+    clearLockConfirmBurst();
+    lockConfirmBurstSeq = Date.now();
+    lockConfirmTimer = setTimeout(() => {
+      lockConfirmBurstSeq = 0;
+      lockConfirmTimer = null;
+    }, 620);
+  }
+
+  function clearBoostUnlockFeedback() {
+    if (boostUnlockTimer) {
+      clearTimeout(boostUnlockTimer);
+      boostUnlockTimer = null;
+    }
+    boostUnlockFeedback = null;
+  }
+
+  function showBoostUnlockFeedback(rate: number) {
+    clearToastNotice();
+    clearLockConfirmBurst();
+    clearBoostUnlockFeedback();
+    boostUnlockFeedback = { rate, seq: Date.now() };
+    boostUnlockTimer = setTimeout(() => {
+      boostUnlockFeedback = null;
+      boostUnlockTimer = null;
+    }, 1080);
+  }
+
   function showToast(msg: string, ttlMs = 1600) {
+    clearBoostUnlockFeedback();
     toastNotice = msg;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = setTimeout(() => {
       toastNotice = '';
+      noticeTimer = null;
     }, ttlMs);
   }
 
@@ -909,6 +961,8 @@
 
   function setSpeed(rate: number) {
     speedBoostLocked = false;
+    clearLockConfirmBurst();
+    clearBoostUnlockFeedback();
     playbackRate = rate;
     if (videoEl) {
       const v = videoEl as any;
@@ -931,7 +985,7 @@
     }
     boostUnlockHoldConsumed = true;
     suppressNextTapUntil = Date.now() + 480;
-    showToast(`${fmtBoostRate(target)}×`, 900);
+    showBoostUnlockFeedback(target);
     try { navigator.vibrate?.(12); } catch {}
   }
 
@@ -1337,6 +1391,8 @@
     isDestroyed = true;
     playGeneration++;
     endTouchBoost(true);
+    clearLockConfirmBurst();
+    clearBoostUnlockFeedback();
     cancelKeyboardSeek();
     stopBufferTicker();
     if (heartbeatTimer) {
@@ -2050,11 +2106,14 @@
         speedBoostLocked = false;
         playbackRate = 1;
         if (videoEl) videoEl.playbackRate = 1;
-        showToast('1×', 900);
+        showBoostUnlockFeedback(1);
       } else {
+        clearToastNotice();
+        clearBoostUnlockFeedback();
         if (!speedBoostLocked) lockedBoostReturnRate = prevRate;
         speedBoostLocked = true;
         playbackRate = finalRate;
+        triggerLockConfirmBurst();
         if (videoEl) {
           const vAny = videoEl as any;
           if ('preservesPitch' in vAny) vAny.preservesPitch = true;
@@ -2135,6 +2194,8 @@
         const vAny = videoEl as any;
         if ('preservesPitch' in vAny) vAny.preservesPitch = true;
         else if ('webkitPreservesPitch' in vAny) vAny.webkitPreservesPitch = true;
+        clearToastNotice();
+        clearBoostUnlockFeedback();
         touchBoostIsMouse = true;
         touchBoostActive = true;
         videoEl.playbackRate = touchBoostRate;
@@ -2175,6 +2236,8 @@
         const vAny = videoEl as any;
         if ('preservesPitch' in vAny) vAny.preservesPitch = true;
         else if ('webkitPreservesPitch' in vAny) vAny.webkitPreservesPitch = true;
+        clearToastNotice();
+        clearBoostUnlockFeedback();
         touchBoostIsMouse = false;
         touchBoostActive = true;
         videoEl.playbackRate = touchBoostRate;
@@ -2683,6 +2746,8 @@
     if (seekFeedbackTimer) clearTimeout(seekFeedbackTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
     if (lockHintTimer) clearTimeout(lockHintTimer);
+    if (lockConfirmTimer) clearTimeout(lockConfirmTimer);
+    if (boostUnlockTimer) clearTimeout(boostUnlockTimer);
     if (centerTapTimer) clearTimeout(centerTapTimer);
     if (singleTapTimer) clearTimeout(singleTapTimer);
     if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
@@ -3593,73 +3658,115 @@
     </div>
   {/if}
 
-  <!-- 触屏 / 鼠标长按倍速一体变形胶囊（极简单行 + 橡胶阻尼下滑 + 内嵌进度条，零换行零重叠） -->
+  <!-- 触屏 / 鼠标长按倍速一体变形胶囊（统一固定锚点 + 统一双三角/锁扣图标体系 + 保留完整下滑阻尼与液态填充固定动效） -->
   {#if touchBoostActive}
     <div
-      class="cinema-boost-enter pointer-events-none absolute left-1/2 z-35 -translate-x-1/2"
-      style="top: calc(max(0.75rem, env(safe-area-inset-top)) + 2.65rem);"
+      data-speed-hud="boost"
+      class="cinema-top-hud-anchor pointer-events-none absolute left-1/2 z-35 -translate-x-1/2"
     >
-      <div
-        class="cinema-boost-card min-w-[118px] overflow-hidden rounded-2xl border backdrop-blur-2xl transition-[border-color,background-color,box-shadow] duration-200 {touchBoostWillLock ? 'border-[#ff4d57]/65 bg-[#1b1114]/92 shadow-[0_10px_28px_rgba(229,9,20,0.34)]' : 'border-white/14 bg-[#121216]/88 shadow-[0_10px_26px_rgba(0,0,0,0.48)]'}"
-        style="transform: translate3d(0, {boostCapsuleOffsetY}px, 0) scale({touchBoostWillLock ? 1.03 : 1});"
-      >
-        <!-- 上半区：极简倍速数值 + 双三角阶梯光波 -->
-        <div class="flex items-center justify-center gap-1.5 px-3.5 pt-1.5 pb-1 text-xs font-semibold whitespace-nowrap text-white">
-          <span
-            class="text-white/40 transition-opacity duration-150"
-            style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
-          >‹</span>
-          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-[#ff3b45]" fill="currentColor">
-            <path class="cinema-ff-tri-1" d="M4 17.5L12 12L4 6.5v11z" />
-            <path class="cinema-ff-tri-2" d="M12.5 17.5L20.5 12L12.5 6.5v11z" />
-          </svg>
-          <span class="tabular-nums tracking-tight">{fmtBoostRate(touchBoostRate)}×</span>
-          <span
-            class="text-white/40 transition-opacity duration-150"
-            style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
-          >›</span>
-        </div>
-
-        <!-- 下半区：一体内嵌下滑锁轨（横向液态填充 + 锁扣轻弹闭合） -->
-        <div class="relative flex items-center justify-center border-t border-white/10 px-3 py-1 text-[10.5px] font-medium whitespace-nowrap">
+      <div class="cinema-boost-enter">
+        <div
+          class="cinema-boost-drag"
+          style="transform: translate3d(0, {boostCapsuleOffsetY}px, 0);"
+        >
           <div
-            class="pointer-events-none absolute inset-0 origin-left transition-[background-color] duration-150 {touchBoostWillLock ? 'bg-[#E50914]/88' : 'bg-[#E50914]/28'}"
-            style="transform: scaleX({touchBoostWillLock ? 1 : boostLockProgress});"
-          ></div>
-          <span class="relative z-10 flex items-center gap-1 whitespace-nowrap transition-colors duration-150 {touchBoostWillLock ? 'text-white' : 'text-white/75'}">
-            {#if touchBoostWillLock}
-              <svg viewBox="0 0 24 24" class="cinema-lock-icon-pop h-3 w-3 shrink-0 text-white" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
+            class="cinema-boost-card cinema-speed-surface min-w-[124px] overflow-hidden rounded-2xl border transition-[transform,border-color,background-color,box-shadow] duration-200 {touchBoostWillLock ? 'scale-[1.03] border-[#ff4d57]/65 bg-[#1b1114]/92 shadow-[0_10px_28px_rgba(229,9,20,0.34)]' : 'scale-100 border-white/14 bg-[#121216]/88 shadow-[0_10px_26px_rgba(0,0,0,0.48)]'}"
+          >
+            <!-- 上半区：与固定态、解除态完全统一高度与图标的倍速读数行 -->
+            <div class="flex h-8 items-center justify-center gap-1.5 px-3.5 text-xs leading-none font-semibold whitespace-nowrap text-white">
+              <span
+                class="text-white/40 transition-opacity duration-150"
+                style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
+              >‹</span>
+              <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-[#ff3b45]" fill="currentColor">
+                <path class="cinema-ff-tri-1" d="M4 17.5L12 12L4 6.5v11z" />
+                <path class="cinema-ff-tri-2" d="M12.5 17.5L20.5 12L12.5 6.5v11z" />
               </svg>
-              <span>{appStore.t('player.releaseToLock')}</span>
-            {:else}
-              <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-white/70" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
-              </svg>
-              <span>{appStore.t('player.slideDownToLock')}</span>
-              <svg viewBox="0 0 14 14" class="cinema-down-nudge h-2.5 w-2.5 shrink-0 text-white/55" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3.5 5.25L7 8.75L10.5 5.25" />
-              </svg>
-            {/if}
-          </span>
+              <span class="tabular-nums tracking-tight">{fmtBoostRate(touchBoostRate)}×</span>
+              <span
+                class="text-white/40 transition-opacity duration-150"
+                style="opacity: {touchBoostWillLock ? 0 : Math.max(0.15, 0.75 - boostLockProgress * 0.7)};"
+              >›</span>
+            </div>
+
+            <!-- 下半区：一体内嵌下滑锁轨（横向液态填充 + 下滑引导轻弹 + 锁扣轻弹闭合） -->
+            <div class="relative flex h-6.5 items-center justify-center border-t border-white/10 px-3 text-[10.5px] leading-none font-medium whitespace-nowrap">
+              <div
+                class="pointer-events-none absolute inset-0 origin-left transition-[background-color] duration-150 {touchBoostWillLock ? 'bg-[#E50914]/88' : 'bg-[#E50914]/28'}"
+                style="transform: scaleX({touchBoostWillLock ? 1 : boostLockProgress});"
+              ></div>
+              <span class="relative z-10 flex items-center gap-1 whitespace-nowrap transition-colors duration-150 {touchBoostWillLock ? 'text-white' : 'text-white/75'}">
+                {#if touchBoostWillLock}
+                  <svg viewBox="0 0 24 24" class="cinema-lock-icon-pop h-3 w-3 shrink-0 text-white" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                  </svg>
+                  <span>{appStore.t('player.releaseToLock')}</span>
+                {:else}
+                  <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-white/75" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
+                  </svg>
+                  <span>{appStore.t('player.slideDownToLock')}</span>
+                  <svg viewBox="0 0 14 14" class="cinema-down-nudge h-2.5 w-2.5 shrink-0 text-white/55" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3.5 5.25L7 8.75L10.5 5.25" />
+                  </svg>
+                {/if}
+              </span>
+            </div>
+          </div>
         </div>
       </div>
     </div>
   {/if}
 
-  <!-- 已锁定倍速极简微胶囊（仅锁图标 + 倍速，单行零折行；再次长按屏幕解除） -->
-  {#if speedBoostLocked && !touchBoostActive && !isLocked && !toastNotice && playbackRate !== 1}
+  <!-- 已锁定倍速胶囊（与长按态、解除态完全同一固定锚点与图标视觉体系，不随控制栏/进度条显隐上下位移；再次长按屏幕解除） -->
+  {#if speedBoostLocked && !touchBoostActive && !isLocked && playbackRate !== 1}
     <div
-      class="pointer-events-none absolute left-1/2 z-35 -translate-x-1/2 transition-[top] duration-200"
-      style="top: calc(max(0.75rem, env(safe-area-inset-top)) + {controlsVisible ? '2.85rem' : '0.75rem'});"
+      data-speed-hud="locked"
+      class="cinema-top-hud-anchor pointer-events-none absolute left-1/2 z-35 -translate-x-1/2 transition-opacity duration-150 {toastNotice || boostUnlockFeedback ? 'opacity-0' : 'opacity-100'}"
     >
-      <div class="cinema-locked-speed-pill cinema-glass flex h-6.5 items-center gap-1 rounded-full border-[#ff4d57]/35 px-2.5 text-[11px] font-semibold whitespace-nowrap text-white shadow-[0_6px_18px_rgba(0,0,0,0.42)]">
-        <svg viewBox="0 0 24 24" class="h-3 w-3 shrink-0 text-[#ff4d57]" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+      <div class="cinema-locked-speed-pill cinema-speed-surface relative flex h-8 items-center justify-center gap-1.5 rounded-2xl border border-[#ff4d57]/42 bg-[#121216]/88 px-3.5 text-xs leading-none font-semibold whitespace-nowrap text-white shadow-[0_10px_26px_rgba(0,0,0,0.46)]">
+        {#if lockConfirmBurstSeq > 0}
+          {#key lockConfirmBurstSeq}
+            <span class="cinema-lock-ring pointer-events-none absolute inset-0 rounded-2xl"></span>
+          {/key}
+        {/if}
+        <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 shrink-0 text-[#ff3b45]" fill="currentColor">
+          <path d="M4 17.5L12 12L4 6.5v11z" />
+          <path d="M12.5 17.5L20.5 12L12.5 6.5v11z" />
+        </svg>
+        <span class="tabular-nums tracking-tight">{fmtBoostRate(playbackRate)}×</span>
+        <span class="h-2.5 w-px bg-white/16"></span>
+        <svg viewBox="0 0 24 24" class="{lockConfirmBurstSeq > 0 ? 'cinema-lock-icon-pop' : ''} h-3 w-3 shrink-0 text-[#ff4d57]" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
         </svg>
-        <span class="tabular-nums">{fmtBoostRate(playbackRate)}×</span>
       </div>
     </div>
+  {/if}
+
+  <!-- 再长按解除倍速反馈胶囊（与长按态、固定态完全同一固定锚点与图标视觉体系，锁扣轻弹开启后渐隐） -->
+  {#if boostUnlockFeedback && !touchBoostActive && !isLocked}
+    {#key boostUnlockFeedback.seq}
+      <div
+        data-speed-hud="unlock"
+        class="cinema-top-hud-anchor pointer-events-none absolute left-1/2 z-35 -translate-x-1/2"
+      >
+        <div class="cinema-unlock-speed-pill cinema-speed-surface flex h-8 items-center justify-center gap-1.5 rounded-2xl border border-white/14 bg-[#121216]/88 px-3.5 text-xs leading-none font-semibold whitespace-nowrap text-white shadow-[0_10px_26px_rgba(0,0,0,0.46)]">
+          <svg
+            viewBox="0 0 24 24"
+            class="h-3.5 w-3.5 shrink-0 {boostUnlockFeedback.rate === 1 ? 'text-white/55' : 'text-[#ff3b45]'}"
+            fill="currentColor"
+          >
+            <path d="M4 17.5L12 12L4 6.5v11z" />
+            <path d="M12.5 17.5L20.5 12L12.5 6.5v11z" />
+          </svg>
+          <span class="tabular-nums tracking-tight">{fmtBoostRate(boostUnlockFeedback.rate)}×</span>
+          <span class="h-2.5 w-px bg-white/16"></span>
+          <svg viewBox="0 0 24 24" class="cinema-unlock-icon-pop h-3 w-3 shrink-0 text-white/85" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
+          </svg>
+        </div>
+      </div>
+    {/key}
   {/if}
 
   <!-- 断点续播恢复胶囊（左下角完整提示 + 从头播放，窄屏自适应不溢出） -->
@@ -3752,13 +3859,12 @@
     </div>
   {/if}
 
-  <!-- 轻量 Toast 提示（严格单行不折行） -->
+  <!-- 轻量 Toast 提示（严格单行不折行，与倍速 HUD 共享同一顶中固定锚点） -->
   {#if toastNotice}
     <div
-      class="cinema-glass pointer-events-none absolute left-1/2 z-35 max-w-[calc(100vw-2rem)] -translate-x-1/2 truncate rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap text-white shadow-xl"
-      style="top: calc(max(0.75rem, env(safe-area-inset-top)) + 2.75rem);"
+      class="cinema-glass cinema-top-hud-anchor pointer-events-none absolute left-1/2 z-35 flex h-8 max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center rounded-2xl px-3.5 text-xs leading-none font-medium whitespace-nowrap text-white shadow-[0_10px_26px_rgba(0,0,0,0.46)]"
     >
-      {toastNotice}
+      <span class="truncate">{toastNotice}</span>
     </div>
   {/if}
 
@@ -3914,6 +4020,11 @@
   .cinema-menu-panel {
     top: max(3.4rem, calc(env(safe-area-inset-top) + 2.75rem));
   }
+  /* 顶部倍速 HUD（长按倍速 / 固定倍速 / 再长按解除）与顶部轻量提示统一固定锚点：
+     始终锚定在顶栏安全区下方固定像素，绝不随控制栏或进度条显隐上下跳动 */
+  .cinema-top-hud-anchor {
+    top: calc(max(0.75rem, env(safe-area-inset-top)) + var(--cinema-btn) + 0.5rem);
+  }
   @media (min-width: 640px) {
     .cinema-safe-header {
       padding-top: max(1.25rem, env(safe-area-inset-top));
@@ -3927,6 +4038,9 @@
     }
     .cinema-menu-panel {
       top: max(3.75rem, calc(env(safe-area-inset-top) + 3.25rem));
+    }
+    .cinema-top-hud-anchor {
+      top: calc(max(1.25rem, env(safe-area-inset-top)) + var(--cinema-btn) + 0.5rem);
     }
   }
 
@@ -4047,7 +4161,11 @@
     }
   }
 
-  /* 长按倍速一体胶囊动效（柔滑入场 + 双三角阶梯波纹 + 锁扣轻弹 + 锁定落位） */
+  /* 长按倍速一体胶囊、下滑固定落位与再长按解除统一动效系统 */
+  .cinema-speed-surface {
+    -webkit-backdrop-filter: blur(22px);
+    backdrop-filter: blur(22px);
+  }
   .cinema-boost-enter {
     animation: cinema-boost-enter 200ms cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -4060,6 +4178,9 @@
       opacity: 1;
       transform: translateY(0) scale(1);
     }
+  }
+  .cinema-boost-drag {
+    will-change: transform;
   }
   .cinema-boost-card {
     will-change: transform;
@@ -4106,16 +4227,69 @@
     }
   }
   .cinema-locked-speed-pill {
-    animation: cinema-lock-settle 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: cinema-lock-settle 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
   @keyframes cinema-lock-settle {
     from {
-      opacity: 0;
-      transform: translateY(10px) scale(0.94);
+      opacity: 0.85;
+      transform: translateY(12px) scale(1.03);
     }
     to {
       opacity: 1;
       transform: translateY(0) scale(1);
+    }
+  }
+  .cinema-lock-ring {
+    border: 1.5px solid rgba(255, 77, 87, 0.68);
+    animation: cinema-lock-ring 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+  @keyframes cinema-lock-ring {
+    0% {
+      opacity: 0.85;
+      transform: scale(0.96);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.16, 1.38);
+    }
+  }
+  .cinema-unlock-speed-pill {
+    animation: cinema-unlock-lifecycle 1050ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  @keyframes cinema-unlock-lifecycle {
+    0% {
+      opacity: 0.92;
+      transform: scale(0.96);
+    }
+    14% {
+      opacity: 1;
+      transform: scale(1.02);
+    }
+    24% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    76% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translateY(-3px) scale(0.96);
+    }
+  }
+  .cinema-unlock-icon-pop {
+    animation: cinema-unlock-icon-pop 300ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  @keyframes cinema-unlock-icon-pop {
+    0% {
+      transform: scale(0.76) rotate(12deg);
+    }
+    55% {
+      transform: scale(1.18) rotate(-8deg);
+    }
+    100% {
+      transform: scale(1) rotate(0deg);
     }
   }
 
