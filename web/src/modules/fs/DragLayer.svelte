@@ -38,7 +38,7 @@
   <div
     use:portal
     aria-hidden="true"
-    class="pointer-events-none fixed top-0 left-0 z-[95] will-change-transform select-none"
+    class="pointer-events-none fixed top-0 left-0 z-[68] will-change-transform select-none"
     style="transform: translate3d({clampedPos.tx}px, {clampedPos.ty}px, 0);"
   >
     <div class="relative">

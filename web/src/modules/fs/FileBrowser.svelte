@@ -116,7 +116,15 @@
   // 右键 / 长按菜单 & PC 空白处右键菜单 & 磨砂输入弹窗
   let ctxMenu = $state<{ x: number; y: number; entry: FileEntry & { mount?: string } } | null>(null);
   let blankCtxMenu = $state<{ x: number; y: number } | null>(null);
-  let lastPointerType = 'mouse';
+  let lastPointerType = $state(
+    typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches &&
+      !window.matchMedia('(pointer: fine)').matches
+      ? 'touch'
+      : 'mouse',
+  );
+  const allowHtml5Drag = $derived(lastPointerType === 'mouse');
   $effect(() => {
     if (appStore.activePopover !== 'ctx' && ctxMenu) {
       ctxMenu = null;
@@ -796,6 +804,7 @@
   }
 
   function executeOpenEntry(entry: FileEntry & { mount?: string }) {
+    resetDragState();
     const targetMount = entry.mount || appStore.currentMount;
     if (entry.mount && entry.mount !== appStore.currentMount) {
       appStore.currentMount = entry.mount;
@@ -960,6 +969,9 @@
   }
 
   function onWindowPointerMove(e: PointerEvent) {
+    if (e.pointerType === 'mouse' && lastPointerType !== 'mouse') {
+      lastPointerType = 'mouse';
+    }
     if (!marqueeStart) return;
     marqueeStart.lastClientX = e.clientX;
     marqueeStart.lastClientY = e.clientY;
@@ -969,7 +981,7 @@
     }
   }
 
-  function onWindowPointerUp() {
+  function finishMarqueeSelection() {
     dndScroller.stop();
     if (!marqueeStart) return;
     const hadBox = marqueeBox !== null;
@@ -985,6 +997,13 @@
         selectMode = false;
       }
     }
+  }
+
+  function onWindowPointerUp() {
+    if (internalDragging || dragVisual.active) {
+      resetDragState();
+    }
+    finishMarqueeSelection();
   }
 
   function resolveMountForPath(path: string, explicitMount?: string): string {
@@ -1301,9 +1320,53 @@
     return transparentDragImg;
   }
 
+  const hasBlockingOverlayForDrag = $derived(
+    appStore.activeTab !== 'files' ||
+      Boolean(
+        playingPath ||
+          archivePath ||
+          appStore.activeImage ||
+          appStore.activeDocument ||
+          inputModal ||
+          deleteModal ||
+          shareModal ||
+          propsModal ||
+          compressModal ||
+          conflictModal,
+      ),
+  );
+
+  function resetDragState() {
+    dndScroller.stop();
+    dragOutPaths = [];
+    dragPayload = null;
+    dropHoverTarget = null;
+    dropHoverLabel = null;
+    internalDragging = false;
+    internalDropHandled = false;
+    if (dragVisual.active || dragVisual.primaryName || dragVisual.x !== 0 || dragVisual.y !== 0) {
+      dragVisual = {
+        active: false,
+        x: 0,
+        y: 0,
+        primaryName: '',
+        primaryIsDir: false,
+        primaryMime: '',
+        count: 1,
+      };
+    }
+  }
+
+  $effect(() => {
+    if ((hasBlockingOverlayForDrag || !allowHtml5Drag) && (internalDragging || dragVisual.active)) {
+      resetDragState();
+    }
+  });
+
   function onEntryDragStart(e: DragEvent, entry: FileEntry) {
-    if (!e.dataTransfer || inlineRename) {
+    if (!e.dataTransfer || inlineRename || !allowHtml5Drag || hasBlockingOverlayForDrag) {
       e.preventDefault();
+      resetDragState();
       return;
     }
     internalDragging = true;
@@ -1353,16 +1416,9 @@
   }
 
   function onEntryDragEnd(e: DragEvent) {
-    dndScroller.stop();
     const outPaths = dragOutPaths;
     const handledInternally = internalDropHandled;
-    dragOutPaths = [];
-    dragPayload = null;
-    dropHoverTarget = null;
-    dropHoverLabel = null;
-    dragVisual.active = false;
-    internalDragging = false;
-    internalDropHandled = false;
+    resetDragState();
     if (outPaths.length === 0 || handledInternally) return;
     const droppedOutside =
       e.clientX <= 0 ||
@@ -1414,11 +1470,8 @@
     e.preventDefault();
     e.stopPropagation();
     const snap = dragPayload;
+    resetDragState();
     internalDropHandled = true;
-    dragPayload = null;
-    dropHoverTarget = null;
-    dropHoverLabel = null;
-    dragVisual.active = false;
     void requestTransferWithConflictCheck('move', snap.mount, appStore.currentMount, targetDir, snap.paths, false);
   }
 
@@ -1882,8 +1935,12 @@
 
   async function onDropFiles(e: DragEvent) {
     dragDepth = 0;
+    if (internalDragging) {
+      resetDragState();
+      return;
+    }
     dndScroller.stop();
-    if (internalDragging || isReadonly || !e.dataTransfer) return;
+    if (isReadonly || !e.dataTransfer) return;
     e.preventDefault();
     const mount = appStore.currentMount;
     const baseDir = appStore.currentPath;
@@ -2062,6 +2119,10 @@
   });
 
   function onDocVisibilityChange() {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      if (internalDragging || dragVisual.active) resetDragState();
+      return;
+    }
     if (typeof document !== 'undefined' && document.visibilityState === 'visible' && appStore.activeTab === 'files') {
       scheduleLiveFsRefresh();
     }
@@ -2118,6 +2179,7 @@
 
   onDestroy(() => {
     fsDestroyed = true;
+    resetDragState();
     clearTimeout(fsEventRefreshTimer);
     clearTimeout(fsEventReconnectTimer);
     clearInterval(diskPollTimer);
@@ -2146,21 +2208,30 @@
 
 <svelte:window
   onclick={() => {
+    if (internalDragging || dragVisual.active) resetDragState();
     if (appStore.activeTab !== 'files') return;
     if (Date.now() < ignoreWindowClickUntil) return;
     closePopovers();
   }}
+  ontouchstart={() => {
+    lastPointerType = 'touch';
+    if (internalDragging || dragVisual.active) resetDragState();
+  }}
   onpointerdown={(e) => {
     lastPointerType = e.pointerType || 'mouse';
+    if (internalDragging || dragVisual.active) resetDragState();
   }}
   onpointermove={onWindowPointerMove}
   onpointerup={onWindowPointerUp}
-  onpointercancel={onWindowPointerUp}
-  onblur={onWindowPointerUp}
+  onpointercancel={finishMarqueeSelection}
+  onblur={finishMarqueeSelection}
   ondragover={onWindowDragOver}
   ondragend={onEntryDragEnd}
   onpaste={onWindowPaste}
   onkeydown={(e) => {
+    if (e.key === 'Escape' && (internalDragging || dragVisual.active)) {
+      resetDragState();
+    }
     if (appStore.activeTab !== 'files' || appStore.activeImage || appStore.welcomeNoticeOpen || uploadStore.conflictJob || playingPath || archivePath) return;
     const typing = isEditableTarget(e.target);
     const hasOverlay = Boolean(inputModal || deleteModal || shareModal || propsModal || compressModal || conflictModal);
@@ -2662,7 +2733,7 @@
           role="button"
           tabindex="0"
           data-entry-path={entry.path}
-          draggable={inlineRename?.path !== entry.path}
+          draggable={allowHtml5Drag && inlineRename?.path !== entry.path}
           ondragstart={(e) => onEntryDragStart(e, entry)}
           ondragend={onEntryDragEnd}
           ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path, entry.name); }}
@@ -2807,7 +2878,7 @@
           role="button"
           tabindex="0"
           data-entry-path={entry.path}
-          draggable={inlineRename?.path !== entry.path}
+          draggable={allowHtml5Drag && inlineRename?.path !== entry.path}
           ondragstart={(e) => onEntryDragStart(e, entry)}
           ondragend={onEntryDragEnd}
           ondragover={(e) => { if (entry.is_dir) onDirDragOver(e, entry.path, entry.path, entry.name); }}
@@ -4138,7 +4209,7 @@
 {/if}
 
 <DragLayer
-  active={dragVisual.active}
+  active={dragVisual.active && !hasBlockingOverlayForDrag}
   x={dragVisual.x}
   y={dragVisual.y}
   primaryName={dragVisual.primaryName}
