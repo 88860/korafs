@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="renderer" content="webkit" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="format-detection" content="telephone=no, email=no, address=no" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta id="meta-theme-color" name="theme-color" content="#090d16" />
+    <link rel="icon" type="image/png" href="/icons/kora-prism.png" />
+    <title>KoraFS</title>
+    <script>
+      (function () {
+        function parseHex(h) {
+          if (typeof h !== 'string') return null;
+          var s = h.trim().replace(/^#/, '');
+          if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+          if (!/^[0-9a-fA-F]{6}$/.test(s)) return null;
+          return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+        }
+        try {
+          var root = document.documentElement;
+          var s = root.style;
+          var raw = localStorage.getItem('korafs_ui');
+          var ui = raw ? JSON.parse(raw) : null;
+          if (ui) {
+            if (ui.site_title) document.title = ui.site_title;
+            if (ui.site_icon_url) {
+              var lk = document.querySelector('link[rel="icon"]') || document.createElement('link');
+              lk.setAttribute('rel', 'icon');
+              lk.removeAttribute('type');
+              lk.setAttribute('href', ui.site_icon_url);
+              if (!lk.parentNode) document.head.appendChild(lk);
+              var tk = document.querySelector('link[rel="apple-touch-icon"]') || document.createElement('link');
+              tk.setAttribute('rel', 'apple-touch-icon');
+              tk.setAttribute('href', ui.site_icon_url);
+              if (!tk.parentNode) document.head.appendChild(tk);
+            }
+            if (ui.accent_color) s.setProperty('--accent', ui.accent_color);
+            if (ui.bg_color) s.setProperty('--bg-page', ui.bg_color);
+            if (ui.surface_color) s.setProperty('--surface-card', ui.surface_color);
+            if (ui.theme_preset) {
+              root.setAttribute('data-theme-preset', String(ui.theme_preset).trim().toLowerCase());
+            }
+            var surfRgb = parseHex(ui.surface_color);
+            var bgRgb = parseHex(ui.bg_color);
+            var effRgb = surfRgb || bgRgb;
+            var isLight = ui.default_theme === 'light';
+            if (effRgb) {
+              isLight = (0.299 * effRgb[0] + 0.587 * effRgb[1] + 0.114 * effRgb[2]) / 255 >= 0.56;
+            }
+            root.classList.toggle('dark', !isLight);
+            s.colorScheme = isLight ? 'light' : 'dark';
+            var pat = String(ui.bg_pattern || '').trim().toLowerCase();
+            var customUrl = String(ui.bg_custom || '').trim();
+            var activePat = pat === 'custom' && !customUrl ? '' : pat;
+            root.setAttribute('data-bg-pattern', activePat);
+            s.setProperty('--bg-scrim', isLight ? 'rgba(245, 247, 252, 0.66)' : 'rgba(8, 10, 14, 0.62)');
+          }
+        } catch (e) {}
+        try {
+          var isTouch = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+            /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(navigator.userAgent);
+          if (isTouch) {
+            var w = Math.round(window.innerWidth || document.documentElement.clientWidth || 0);
+            var sw = Math.round((window.screen && window.screen.width) || 0);
+            var sh = Math.round((window.screen && window.screen.height) || 0);
+            var sMax = Math.max(sw, sh);
+            if (w > 0 && (!sMax || w <= sMax + 120)) {
+              var lockRaw = localStorage.getItem('korafs_bg_lock_v1');
+              var lockMap = lockRaw ? JSON.parse(lockRaw) : null;
+              var key = w + 'x' + Math.min(sw, sh) + 'x' + sMax;
+              var cachedH = lockMap && typeof lockMap[key] === 'number' ? Math.round(lockMap[key]) : 0;
+              var baseH = Math.round(Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0));
+              if (cachedH > 0 && cachedH >= baseH && baseH >= cachedH * 0.72 && (!sMax || cachedH <= sMax + 120)) {
+                var rs = document.documentElement.style;
+                rs.setProperty('--bg-lock-w', w + 'px');
+                rs.setProperty('--bg-lock-h', cachedH + 'px');
+              }
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="antialiased transition-colors duration-200">
+    <div id="korafs-bg-layer" aria-hidden="true">
+      <img id="korafs-bg-img" alt="" decoding="async" fetchpriority="high" />
+      <div class="korafs-bg-scrim"></div>
+    </div>
+    <script>
+      (function () {
+        try {
+          var img = document.getElementById('korafs-bg-img');
+          if (!img) return;
+          img.addEventListener('error', function () { img.setAttribute('data-bg-error', '1'); });
+          img.addEventListener('load', function () { img.removeAttribute('data-bg-error'); });
+          var raw = localStorage.getItem('korafs_ui');
+          if (!raw) return;
+          var ui = JSON.parse(raw);
+          var pat = ui && String(ui.bg_pattern || '').trim().toLowerCase();
+          var url = ui && String(ui.bg_custom || '').trim();
+          if (pat === 'custom' && url) img.setAttribute('src', url);
+        } catch (e) {}
+      })();
+    </script>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

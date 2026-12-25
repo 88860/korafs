@@ -1,0 +1,13 @@
+# KoraFS Caddy 反向代理配置（自动申请并续期 Let's Encrypt 证书，原生支持 HTTP/2 与 HTTP/3）
+# 用法：将下方域名替换为你的实际域名并放到 /etc/caddy/Caddyfile，然后执行 systemctl reload caddy
+
+drive.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8090 {
+        # 关闭代理缓冲以支持 SSE、大文件传输与 HLS 流
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Real-IP {remote_host}
+    }
+}

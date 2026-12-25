@@ -1,0 +1,27 @@
+services:
+  korafs:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: korafs
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+      # 如在 config.yaml 的 server.tls 中启用原生 HTTPS，可取消下一行注释（并挂载证书目录）
+      # - "8443:8443"
+    volumes:
+      - ../config.yaml:/opt/korafs/config.yaml
+      - ./data:/opt/korafs/data
+      - /mnt/data:/mnt/data
+      - /dev/shm/korafs-hls:/dev/shm/korafs-hls
+
+  onlyoffice:
+    image: onlyoffice/documentserver:latest
+    container_name: korafs-onlyoffice
+    profiles: ["office"]
+    restart: unless-stopped
+    ports:
+      - "8082:80"
+    environment:
+      - JWT_ENABLED=true
+      - JWT_SECRET=CHANGE_ME_OFFICE_JWT_SECRET

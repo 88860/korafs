@@ -1,0 +1,27 @@
+[Unit]
+Description=KoraFS File, Media, WebDAV & Download Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=korafs
+Group=korafs
+WorkingDirectory=/opt/korafs
+Environment=HOME=/opt/korafs
+TimeoutStartSec=0
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+SecureBits=noroot noroot-locked
+ExecStartPre=+/opt/korafs/deploy/korafs-prepare.sh
+ExecStart=/opt/korafs/korafs --config /opt/korafs/config.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=korafs
+
+[Install]
+WantedBy=multi-user.target
