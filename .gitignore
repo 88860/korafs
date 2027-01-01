@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+web/node_modules
+web/dist/*
+!web/dist/.gitkeep
+config.yaml
+/data
+*.db
+*.db-shm
+*.db-wal
+.env
+.DS_Store

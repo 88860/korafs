@@ -1,0 +1,262 @@
+name: Release
+run-name: KoraFS Release ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: korafs-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  release-linux-amd64:
+    name: KoraFS Release (linux-amd64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      title: ${{ steps.meta.outputs.title }}
+      rustc_version: ${{ steps.versions.outputs.rustc }}
+      node_version: ${{ steps.versions.outputs.node }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-tags: true
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PKG_VER="${TAG#v}"
+          else
+            PKG_VER="$(node -p "require('./web/package.json').version")"
+            TAG="v${PKG_VER}"
+          fi
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+          echo "title=KoraFS ${PKG_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Record toolchain versions
+        id: versions
+        run: |
+          echo "rustc=$(rustc --version)" >> "$GITHUB_OUTPUT"
+          echo "node=$(node --version)" >> "$GITHUB_OUTPUT"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config ffmpeg 7zip
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
+          fi
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check source tree
+        run: node scripts/ci-verify-source.mjs
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Check web types
+        working-directory: web
+        run: npx svelte-check --tsconfig ./tsconfig.json --threshold warning
+
+      - name: Run web unit tests
+        run: node --test web/tests/frontend.test.mjs
+
+      - name: Build web assets
+        run: |
+          npm --prefix web run build 2>&1 | tee /tmp/vite-build.log
+          if grep -iEq '(\bwarning\b|\bwarn\b|\(!\)|\[INEFFECTIVE_DYNAMIC_IMPORT\])' /tmp/vite-build.log; then
+            echo "ERROR: Vite build emitted warnings"
+            exit 1
+          fi
+          test -f web/dist/index.html
+          grep -q "backdrop-filter" web/dist/assets/*.css
+
+      - name: Run clippy
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Rust tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Build server binary
+        env:
+          RUSTFLAGS: "-D warnings"
+          KORAFS_VERSION: ${{ steps.meta.outputs.tag }}
+          KORAFS_GIT_SHA: ${{ github.sha }}
+          KORAFS_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+          KORAFS_BUILD_TARGET: x86_64-unknown-linux-gnu
+        run: cargo build --release --locked -p korafs-server
+
+      - name: Inspect binary
+        run: |
+          file target/release/korafs
+          ldd target/release/korafs
+          ./target/release/korafs --version
+
+      - name: Run browser integration tests
+        env:
+          KORAFS_BIN: target/release/korafs
+          KORAFS_EXPECTED_VERSION: ${{ steps.meta.outputs.tag }}
+          KORAFS_REPORT_PATH: dist-ci/ui-regression-report.json
+        run: node scripts/ci-ui-regression.mjs
+
+      - name: Package release assets
+        env:
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_VER: ${{ steps.meta.outputs.version }}
+          BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+        run: |
+          rm -rf dist-pkg dist-out
+          mkdir -p dist-pkg dist-out
+          cp target/release/korafs dist-pkg/korafs
+          cp config.example.yaml README.md README_EN.md LICENSE dist-pkg/
+          cp -r deploy dist-pkg/deploy
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const { execSync } = require("node:child_process");
+            const shaFile = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+            const manifest = {
+              product: "KoraFS",
+              version: process.env.REL_VER,
+              tag: process.env.REL_TAG,
+              commit: process.env.GITHUB_SHA,
+              target: "x86_64-unknown-linux-gnu",
+              os: "linux",
+              arch: "amd64",
+              built_at: process.env.BUILD_TIME,
+              workflow: process.env.GITHUB_WORKFLOW,
+              run_id: process.env.GITHUB_RUN_ID,
+              run_number: process.env.GITHUB_RUN_NUMBER,
+              rustc: execSync("rustc --version").toString().trim(),
+              node: execSync("node --version").toString().trim(),
+              cargo_lock_sha256: shaFile("Cargo.lock"),
+              package_lock_sha256: shaFile("web/package-lock.json"),
+              binary_sha256: shaFile("target/release/korafs"),
+            };
+            fs.writeFileSync("dist-out/BUILD_MANIFEST.json", JSON.stringify(manifest, null, 2) + "\n");
+            fs.writeFileSync("dist-pkg/BUILD_MANIFEST.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+          tar -C dist-pkg -czf dist-out/korafs-linux-amd64.tar.gz .
+          cp target/release/korafs dist-out/korafs-linux-amd64
+          (cd dist-out \
+            && sha256sum korafs-linux-amd64.tar.gz > korafs-linux-amd64.tar.gz.sha256 \
+            && sha256sum korafs-linux-amd64 > korafs-linux-amd64.sha256 \
+            && cat korafs-linux-amd64.tar.gz.sha256 korafs-linux-amd64.sha256 > SHA256SUMS.txt)
+          NOTES="$(git tag -l --format='%(contents)' "${REL_TAG}" | sed -e 's/[[:space:]]*$//')"
+          if [ -n "${NOTES}" ]; then
+            printf '%s\n' "${NOTES}" > dist-out/release_notes.md
+          else
+            printf 'KoraFS %s\n' "${REL_VER}" > dist-out/release_notes.md
+          fi
+          cp dist-ci/ui-regression-report.json dist-out/ui-regression-report.json
+          tar -tzf dist-out/korafs-linux-amd64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: korafs-linux-amd64
+          path: dist-out
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: release-linux-amd64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: korafs-linux-amd64
+          path: dist-out
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
+        with:
+          name: ${{ needs.release-linux-amd64.outputs.title }}
+          body_path: dist-out/release_notes.md
+          generate_release_notes: false
+          files: |
+            dist-out/korafs-linux-amd64.tar.gz
+            dist-out/korafs-linux-amd64.tar.gz.sha256
+            dist-out/korafs-linux-amd64
+            dist-out/korafs-linux-amd64.sha256
+            dist-out/SHA256SUMS.txt
+            dist-out/BUILD_MANIFEST.json
+
+      - name: Write summary
+        env:
+          REL_VER: ${{ needs.release-linux-amd64.outputs.version }}
+          REL_TAG: ${{ needs.release-linux-amd64.outputs.tag }}
+          RUSTC_VER: ${{ needs.release-linux-amd64.outputs.rustc_version }}
+          NODE_VER: ${{ needs.release-linux-amd64.outputs.node_version }}
+        run: |
+          {
+            echo "## KoraFS ${REL_VER}"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Tag | \`${REL_TAG}\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Run ID | \`${GITHUB_RUN_ID}\` (#${GITHUB_RUN_NUMBER}) |"
+            echo "| Target | \`x86_64-unknown-linux-gnu\` |"
+            echo "| Rust | \`${RUSTC_VER}\` |"
+            echo "| Node | \`${NODE_VER}\` |"
+            echo ""
+            echo "### SHA-256"
+            echo '```'
+            cat dist-out/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  prune-runs:
+    name: Prune Previous Runs
+    needs: [release-linux-amd64, publish-release]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout prune script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts/ci-prune-runs.mjs
+
+      - name: Prune previous runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-prune-runs.mjs release.yml
